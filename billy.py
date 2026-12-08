@@ -1,3 +1,4 @@
+from collections import deque
 import io
 import json
 import os
@@ -15,11 +16,14 @@ import requests
 from gpiozero import Motor
 
 # ---------- settings you may need to change ----------
-MODELS = [                   # tried in order; falls back automatically on 503 busy errors
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-3.7-flash",
-    "gemini-3.8-flash",
+MODELS = [                   # (model_name, thinking_level); fastest tried first
+    ("gemini-3.5-flash-lite", "minimal"),
+    ("gemini-3.5-flash-lite", "low"),
+    ("gemini-3.1-flash-lite", "minimal"),
+    ("gemini-3.1-flash-lite", "low"),
+    ("gemini-3.5-flash-lite", None),
+    ("gemini-3.7-flash", "low"),
+    ("gemini-3.8-flash", None),
 ]
 WAKE_WORD = "hey_jarvis"     # built-in openWakeWord options: hey_jarvis, hey_mycroft, alexa
 WAKE_THRESHOLD = 0.5         # raise to 0.6 if it triggers accidentally
@@ -48,7 +52,9 @@ if hasattr(openwakeword.utils, "download_models"):
     openwakeword.utils.download_models([WAKE_WORD])
 oww = Model(wakeword_models=[WAKE_WORD], inference_framework="onnx")
 ai = genai.Client()          # reads GEMINI_API_KEY from the environment
+http = requests.Session()    # reuse TLS connection to ElevenLabs for faster TTS
 history = []
+active_model_idx = 0
 
 
 def open_mic_stream():
@@ -83,6 +89,7 @@ def wait_for_wake_word():
 def listen(wait_seconds=CONVERSATION_TIMEOUT):
     """Wait up to `wait_seconds` for speech, then record until ~0.7s of quiet."""
     proc = open_mic_stream()
+    pre_buffer = deque(maxlen=10)  # keep ~0.3s before speech starts, trim dead air
     frames, quiet_frames, speech_frames, heard_speech = [], 0, 0, False
     max_loudness = 0.0
     started = time.time()
@@ -98,14 +105,18 @@ def listen(wait_seconds=CONVERSATION_TIMEOUT):
             if elapsed >= wait_seconds + 10:
                 break
             frame = read_frame(proc, 512)
-            frames.append(frame)
             loudness = float(np.sqrt(np.mean(frame.astype(np.float32) ** 2)))
             max_loudness = max(max_loudness, loudness)
+            if not heard_speech:
+                pre_buffer.append(frame)
+            else:
+                frames.append(frame)
             if loudness > SILENCE_LEVEL:
                 speech_frames += 1
                 quiet_frames = 0
-                if speech_frames >= 3:
+                if not heard_speech and speech_frames >= 3:
                     heard_speech = True
+                    frames.extend(pre_buffer)
             elif heard_speech:
                 quiet_frames += 1
             else:
@@ -116,7 +127,7 @@ def listen(wait_seconds=CONVERSATION_TIMEOUT):
         proc.terminate()
         proc.wait()
 
-    print(f"(Recorded {len(frames) * 512 / 16000:.1f}s, peak loudness: {max_loudness:.0f})")
+    print(f"(Recorded {len(frames) * 512 / 16000:.1f}s of speech, peak loudness: {max_loudness:.0f})")
     if not heard_speech or not frames:
         return None
 
@@ -135,25 +146,34 @@ def listen(wait_seconds=CONVERSATION_TIMEOUT):
 
 
 def ask_audio(wav_bytes):
+    global active_model_idx
+    t0 = time.time()
     audio_part = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
     contents = history + [types.Content(role="user", parts=[audio_part])]
     reply = None
     last_error = None
-    for model_name in MODELS:
+    order = list(range(active_model_idx, len(MODELS))) + list(range(0, active_model_idx))
+    for idx in order:
+        model_name, thinking_level = MODELS[idx]
+        cfg = dict(
+            system_instruction=SYSTEM,
+            max_output_tokens=256 if thinking_level in ("minimal", "low") else 1024,
+            response_mime_type="application/json",
+        )
+        if thinking_level is not None:
+            cfg["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_level)
         try:
             reply = ai.models.generate_content(
                 model=model_name,
                 contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=SYSTEM,
-                    max_output_tokens=1024,
-                    response_mime_type="application/json",
-                ),
+                config=types.GenerateContentConfig(**cfg),
             )
+            active_model_idx = idx
+            print(f"(Gemini [{model_name}, think={thinking_level}]: {time.time() - t0:.2f}s)")
             break
         except Exception as err:
             last_error = err
-            print(f"({model_name} unavailable, trying next...)")
+            print(f"({model_name} [think={thinking_level}] failed, trying next...)")
     if reply is None:
         raise last_error
     data = json.loads(reply.text or "{}")
@@ -168,9 +188,10 @@ def ask_audio(wav_bytes):
 
 
 def speak(text):
+    t0 = time.time()
     wav_path = "/tmp/billy_reply.wav"
     url = f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}?output_format=pcm_16000"
-    response = requests.post(
+    response = http.post(
         url,
         headers={
             "xi-api-key": os.environ["ELEVENLABS_API_KEY"],
@@ -180,6 +201,7 @@ def speak(text):
         timeout=30,
     )
     response.raise_for_status()
+    print(f"(ElevenLabs: {time.time() - t0:.2f}s)")
 
     samples = np.frombuffer(response.content, dtype=np.int16).astype(np.float32)
     peak = float(np.max(np.abs(samples))) if len(samples) else 0.0

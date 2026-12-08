@@ -191,11 +191,12 @@ def speak(text):
         rate = w.getframerate()
         samples = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
 
-    player = subprocess.Popen(["aplay", "-D", SPEAKER_DEVICE, "-q", wav_path])
     step = int(rate * 0.08)  # look at the voice in 80 millisecond slices
-    start = time.time()
     try:
-        body.forward(0.85)   # turn head out toward you while speaking
+        body.forward(1.0)    # bend Billy's head/body out fully while speaking
+        time.sleep(0.25)     # brief head start so Billy turns toward you as he begins talking
+        player = subprocess.Popen(["aplay", "-D", SPEAKER_DEVICE, "-q", wav_path])
+        start = time.time()
         for i in range(0, len(samples), step):
             chunk = samples[i : i + step].astype(np.float32)
             if np.sqrt(np.mean(chunk ** 2)) > MOUTH_LEVEL:
@@ -203,10 +204,10 @@ def speak(text):
             else:
                 mouth.stop()
             time.sleep(max(0, start + (i + step) / rate - time.time()))
+        player.wait()
     finally:
         mouth.stop()
         body.stop()
-        player.wait()
 
 
 def nod():

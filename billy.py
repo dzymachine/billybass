@@ -27,7 +27,7 @@ ELEVENLABS_VOICE_ID = "pqHfZKP75CvOlQylNhV4"  # Bill (premade voice; works on fr
 ELEVENLABS_MODEL = "eleven_flash_v2_5"        # ultra-low latency
 SILENCE_LEVEL = 120          # raise this if it never stops listening
 MOUTH_LEVEL = 800            # lower this if the mouth stays shut
-MOUTH_SPEED = 0.7            # 0 to 1
+MOUTH_SPEED = 1.0            # 0 to 1 (full speed snaps Billy's mouth open cleanly)
 MIC_DEVICE = "plughw:Device,0"      # ALSA capture device from `arecord -l`
 SPEAKER_DEVICE = "plughw:Headphones,0"  # ALSA playback device from `aplay -l`
 CONVERSATION_TIMEOUT = 6     # seconds of silence before returning to wake-word mode
@@ -42,8 +42,8 @@ SYSTEM = (
 )
 # ------------------------------------------------------
 
-mouth = Motor(forward=5, backward=6, enable=12)
-body = Motor(forward=19, backward=26, enable=13)
+body = Motor(forward=5, backward=6, enable=12)    # Motor A: forward=head out, backward=tail flap
+mouth = Motor(forward=19, backward=26, enable=13) # Motor B: backward=mouth open, forward=mouth close
 if hasattr(openwakeword.utils, "download_models"):
     openwakeword.utils.download_models([WAKE_WORD])
 oww = Model(wakeword_models=[WAKE_WORD], inference_framework="onnx")
@@ -194,20 +194,25 @@ def speak(text):
     player = subprocess.Popen(["aplay", "-D", SPEAKER_DEVICE, "-q", wav_path])
     step = int(rate * 0.08)  # look at the voice in 80 millisecond slices
     start = time.time()
-    for i in range(0, len(samples), step):
-        chunk = samples[i : i + step].astype(np.float32)
-        if np.sqrt(np.mean(chunk ** 2)) > MOUTH_LEVEL:
-            mouth.forward(MOUTH_SPEED)   # use backward() if your mouth opens that way
-        else:
-            mouth.stop()
-        time.sleep(max(0, start + (i + step) / rate - time.time()))
-    mouth.stop()
-    player.wait()
+    try:
+        body.forward(0.85)   # turn head out toward you while speaking
+        for i in range(0, len(samples), step):
+            chunk = samples[i : i + step].astype(np.float32)
+            if np.sqrt(np.mean(chunk ** 2)) > MOUTH_LEVEL:
+                mouth.backward(MOUTH_SPEED)  # Motor B backward opens the mouth
+            else:
+                mouth.stop()
+            time.sleep(max(0, start + (i + step) / rate - time.time()))
+    finally:
+        mouth.stop()
+        body.stop()
+        player.wait()
 
 
 def nod():
-    body.forward(0.6)
-    time.sleep(0.3)
+    """Quick tail flap to show Billy heard the wake word."""
+    body.backward(1.0)
+    time.sleep(0.45)
     body.stop()
 
 

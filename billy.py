@@ -17,19 +17,17 @@ from gpiozero import Motor
 
 # ---------- settings you may need to change ----------
 MODELS = [                   # (model_name, thinking_level); fastest tried first
-    ("gemini-3.5-flash-lite", "minimal"),
-    ("gemini-3.5-flash-lite", "low"),
     ("gemini-3.1-flash-lite", "minimal"),
+    ("gemini-3.5-flash-lite", "minimal"),
     ("gemini-3.1-flash-lite", "low"),
-    ("gemini-3.5-flash-lite", None),
+    ("gemini-3.5-flash-lite", "low"),
     ("gemini-3.7-flash", "low"),
-    ("gemini-3.8-flash", None),
 ]
 WAKE_WORD = "hey_jarvis"     # built-in openWakeWord options: hey_jarvis, hey_mycroft, alexa
 WAKE_THRESHOLD = 0.5         # raise to 0.6 if it triggers accidentally
 ELEVENLABS_VOICE_ID = "pqHfZKP75CvOlQylNhV4"  # Bill (premade voice; works on free tier)
 ELEVENLABS_MODEL = "eleven_flash_v2_5"        # ultra-low latency
-SILENCE_LEVEL = 120          # raise this if it never stops listening
+SILENCE_LEVEL = 250          # raise this if it never stops listening
 MOUTH_LEVEL = 800            # lower this if the mouth stays shut
 MOUTH_SPEED = 1.0            # 0 to 1 (full speed snaps Billy's mouth open cleanly)
 MIC_DEVICE = "plughw:Device,0"      # ALSA capture device from `arecord -l`
@@ -51,7 +49,9 @@ mouth = Motor(forward=19, backward=26, enable=13) # Motor B: backward=mouth open
 if hasattr(openwakeword.utils, "download_models"):
     openwakeword.utils.download_models([WAKE_WORD])
 oww = Model(wakeword_models=[WAKE_WORD], inference_framework="onnx")
-ai = genai.Client()          # reads GEMINI_API_KEY from the environment
+ai = genai.Client(           # reads GEMINI_API_KEY from the environment
+    http_options=types.HttpOptions(timeout=6000)  # fail over fast instead of hanging 12s
+)
 http = requests.Session()    # reuse TLS connection to ElevenLabs for faster TTS
 history = []
 active_model_idx = 0
@@ -244,6 +244,12 @@ def nod():
 
 
 if __name__ == "__main__":
+    # Always ensure Pi 3.5mm output is at 100% after reboots
+    subprocess.run(
+        ["amixer", "-c", "1", "sset", "PCM", "100%"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
     print(f"Billy is ready (mic: {MIC_DEVICE}, speaker: {SPEAKER_DEVICE}).")
     while True:
         try:

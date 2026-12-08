@@ -181,15 +181,19 @@ def speak(text):
     )
     response.raise_for_status()
 
+    samples = np.frombuffer(response.content, dtype=np.int16).astype(np.float32)
+    peak = float(np.max(np.abs(samples))) if len(samples) else 0.0
+    if peak > 0:
+        samples = np.clip(samples * (31000.0 / peak), -32768, 32767)
+    samples = samples.astype(np.int16)
+
     with wave.open(wav_path, "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(16000)
-        w.writeframes(response.content)
+        w.writeframes(samples.tobytes())
 
-    with wave.open(wav_path) as w:
-        rate = w.getframerate()
-        samples = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+    rate = 16000
 
     step = int(rate * 0.08)  # look at the voice in 80 millisecond slices
     try:

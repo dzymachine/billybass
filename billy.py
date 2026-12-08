@@ -32,6 +32,7 @@ MOUTH_LEVEL = 800            # lower this if the mouth stays shut
 MOUTH_SPEED = 1.0            # 0 to 1 (full speed snaps Billy's mouth open cleanly)
 MIC_DEVICE = "plughw:Device,0"      # ALSA capture device from `arecord -l`
 SPEAKER_DEVICE = "plughw:Headphones,0"  # ALSA playback device from `aplay -l`
+SPEAKER_VOLUME = "75%"       # keeps amp power draw safe on Pi 5V; raise if amp has its own power
 CONVERSATION_TIMEOUT = 6     # seconds of silence before returning to wake-word mode
 SYSTEM = (
     "You are Billy, a talking singing fish mounted on a wall plaque. "
@@ -244,9 +245,9 @@ def nod():
 
 
 if __name__ == "__main__":
-    # Always ensure Pi 3.5mm output is at 100% after reboots
+    # Set safe Pi 3.5mm output volume on startup
     subprocess.run(
-        ["amixer", "-c", "1", "sset", "PCM", "100%"],
+        ["amixer", "-c", "1", "sset", "PCM", SPEAKER_VOLUME],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )

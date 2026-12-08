@@ -50,9 +50,7 @@ mouth = Motor(forward=19, backward=26, enable=13) # Motor B: backward=mouth open
 if hasattr(openwakeword.utils, "download_models"):
     openwakeword.utils.download_models([WAKE_WORD])
 oww = Model(wakeword_models=[WAKE_WORD], inference_framework="onnx")
-ai = genai.Client(           # reads GEMINI_API_KEY from the environment
-    http_options=types.HttpOptions(timeout=6000)  # fail over fast instead of hanging 12s
-)
+ai = genai.Client()          # reads GEMINI_API_KEY from the environment
 http = requests.Session()    # reuse TLS connection to ElevenLabs for faster TTS
 history = []
 active_model_idx = 0
@@ -174,7 +172,7 @@ def ask_audio(wav_bytes):
             break
         except Exception as err:
             last_error = err
-            print(f"({model_name} [think={thinking_level}] failed, trying next...)")
+            print(f"({model_name} [think={thinking_level}] failed: {err})")
     if reply is None:
         raise last_error
     data = json.loads(reply.text or "{}")

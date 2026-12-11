@@ -82,7 +82,20 @@ class VoiceEngine:
         if "wakeword_models" in params:
             oww_kwargs["wakeword_models"] = [WAKE_WORD]
         elif "wakeword_model_paths" in params:
-            oww_kwargs["wakeword_model_paths"] = [WAKE_WORD]
+            model_path = WAKE_WORD
+            if not Path(model_path).exists():
+                models_meta = getattr(openwakeword, "MODELS", {})
+                if WAKE_WORD in models_meta and "model_path" in models_meta[WAKE_WORD]:
+                    model_path = models_meta[WAKE_WORD]["model_path"]
+                    if not Path(model_path).exists() and model_path.endswith(".tflite"):
+                        onnx_alt = model_path[:-7] + ".onnx"
+                        if Path(onnx_alt).exists():
+                            model_path = onnx_alt
+                elif hasattr(openwakeword, "get_pretrained_model_paths"):
+                    matches = [p for p in openwakeword.get_pretrained_model_paths() if WAKE_WORD in p]
+                    if matches:
+                        model_path = matches[0]
+            oww_kwargs["wakeword_model_paths"] = [model_path]
         if "inference_framework" in params:
             oww_kwargs["inference_framework"] = "onnx"
         self.oww = Model(**oww_kwargs)

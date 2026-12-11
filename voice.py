@@ -70,13 +70,22 @@ class VoiceEngine:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        import inspect
         import openwakeword
         import openwakeword.utils
         from openwakeword.model import Model
 
-        if hasattr(openwakeword.utils, "download_models"):
+        if hasattr(openwakeword.utils, "download_models") and not Path(WAKE_WORD).exists():
             openwakeword.utils.download_models([WAKE_WORD])
-        self.oww = Model(wakeword_models=[WAKE_WORD], inference_framework="onnx")
+        params = inspect.signature(Model.__init__).parameters
+        oww_kwargs = {}
+        if "wakeword_models" in params:
+            oww_kwargs["wakeword_models"] = [WAKE_WORD]
+        elif "wakeword_model_paths" in params:
+            oww_kwargs["wakeword_model_paths"] = [WAKE_WORD]
+        if "inference_framework" in params:
+            oww_kwargs["inference_framework"] = "onnx"
+        self.oww = Model(**oww_kwargs)
 
         # Warm up missing ack clips in background so first tool call is instant too
         threading.Thread(target=self._warm_ack_cache, daemon=True).start()
@@ -159,7 +168,7 @@ class VoiceEngine:
                     quiet_frames += 1
                 else:
                     speech_frames = 0
-                if heard_speech and quiet_frames > 22:
+                if heard_speech and quiet_frames > 18:
                     break
         finally:
             proc.terminate()
@@ -218,6 +227,8 @@ class VoiceEngine:
         pending = bytearray()
         open_streak = 0
         running_rms = float(MOUTH_LEVEL)
+        start_play = None
+        slices_played = 0
         try:
             assert player.stdin is not None
             for chunk in chunk_iter:
@@ -232,6 +243,9 @@ class VoiceEngine:
                     running_rms = 0.85 * running_rms + 0.15 * rms
                     threshold = max(MOUTH_LEVEL, running_rms * 0.55)
 
+                    if start_play is None:
+                        start_play = time.time()
+
                     if rms > threshold and open_streak < 3:
                         self.motors.set_mouth(True)
                         open_streak += 1
@@ -241,6 +255,10 @@ class VoiceEngine:
 
                     player.stdin.write(_compress_pcm(raw_arr))
                     player.stdin.flush()
+                    slices_played += 1
+                    delay = start_play + slices_played * 0.06 - time.time()
+                    if delay > 0:
+                        time.sleep(delay)
 
             # Flush any trailing bytes (ensure even byte count for S16_LE)
             if len(pending) >= 2:
@@ -275,7 +293,6 @@ class VoiceEngine:
                 def _chunks():
                     for i in range(0, len(raw), FRAME_BYTES_60MS):
                         yield raw[i : i + FRAME_BYTES_60MS]
-                        time.sleep(0.055)  # pace mouth-sync smoothly with local playback
                 self._play_pcm_chunks(_chunks(), playful=False)
         else:
             # Don't block a fast tool waiting for ElevenLabs; just twitch tail & stream live if needed

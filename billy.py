@@ -28,11 +28,11 @@ WAKE_THRESHOLD = 0.5         # raise to 0.6 if it triggers accidentally
 ELEVENLABS_VOICE_ID = "pqHfZKP75CvOlQylNhV4"  # Bill (premade voice; works on free tier)
 ELEVENLABS_MODEL = "eleven_flash_v2_5"        # ultra-low latency
 SILENCE_LEVEL = 250          # raise this if it never stops listening
-MOUTH_LEVEL = 800            # lower this if the mouth stays shut
+MOUTH_LEVEL = 400            # lower this if the mouth stays shut
 MOUTH_SPEED = 1.0            # 0 to 1 (full speed snaps Billy's mouth open cleanly)
 MIC_DEVICE = "plughw:Device,0"      # ALSA capture device from `arecord -l`
 SPEAKER_DEVICE = "plughw:Headphones,0"  # ALSA playback device from `aplay -l`
-SPEAKER_VOLUME = "75%"       # keeps amp power draw safe on Pi 5V; raise if amp has its own power
+SPEAKER_VOLUME = "100%"      # safe at 100% now that the amp has its own 5V wall power
 CONVERSATION_TIMEOUT = 6     # seconds of silence before returning to wake-word mode
 SYSTEM = (
     "You are Billy, a talking singing fish mounted on a wall plaque. "
@@ -202,33 +202,46 @@ def speak(text):
     response.raise_for_status()
     print(f"(ElevenLabs: {time.time() - t0:.2f}s)")
 
-    samples = np.frombuffer(response.content, dtype=np.int16).astype(np.float32)
-    peak = float(np.max(np.abs(samples))) if len(samples) else 0.0
+    raw_samples = np.frombuffer(response.content, dtype=np.int16).astype(np.float32)
+    peak = float(np.max(np.abs(raw_samples))) if len(raw_samples) else 0.0
     if peak > 0:
-        samples = np.clip(samples * (31000.0 / peak), -32768, 32767)
-    samples = samples.astype(np.int16)
+        # Soft-compress + normalize so speech is much louder on Billy's small speaker
+        norm = raw_samples / peak
+        boosted = np.tanh(norm * 2.5) / np.tanh(2.5)
+        play_samples = np.clip(boosted * 32000.0, -32768, 32767).astype(np.int16)
+    else:
+        play_samples = raw_samples.astype(np.int16)
 
     with wave.open(wav_path, "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(16000)
-        w.writeframes(samples.tobytes())
+        w.writeframes(play_samples.tobytes())
 
     rate = 16000
+    step = int(rate * 0.06)  # 60ms slices for livelier syllable flapping
+    # Use raw (uncompressed) dynamics for mouth sync so quiet/loud syllables stand out
+    rms_values = [
+        float(np.sqrt(np.mean(raw_samples[i : i + step] ** 2)))
+        for i in range(0, len(raw_samples), step)
+    ]
+    avg_rms = float(np.mean(rms_values)) if rms_values else MOUTH_LEVEL
+    threshold = max(MOUTH_LEVEL, avg_rms * 0.45)
 
-    step = int(rate * 0.08)  # look at the voice in 80 millisecond slices
     try:
         body.forward(1.0)    # bend Billy's head/body out fully while speaking
         time.sleep(0.25)     # brief head start so Billy turns toward you as he begins talking
         player = subprocess.Popen(["aplay", "-D", SPEAKER_DEVICE, "-q", wav_path])
         start = time.time()
-        for i in range(0, len(samples), step):
-            chunk = samples[i : i + step].astype(np.float32)
-            if np.sqrt(np.mean(chunk ** 2)) > MOUTH_LEVEL:
+        open_streak = 0
+        for idx, rms in enumerate(rms_values):
+            if rms > threshold and open_streak < 3:
                 mouth.backward(MOUTH_SPEED)  # Motor B backward opens the mouth
+                open_streak += 1
             else:
                 mouth.stop()
-            time.sleep(max(0, start + (i + step) / rate - time.time()))
+                open_streak = 0
+            time.sleep(max(0, start + (idx + 1) * step / rate - time.time()))
         player.wait()
     finally:
         mouth.stop()

@@ -2,6 +2,7 @@ from collections import deque
 import io
 import json
 import os
+import random
 import subprocess
 import time
 import wave
@@ -229,6 +230,13 @@ def speak(text):
     threshold = max(MOUTH_LEVEL, avg_rms * 0.45)
 
     try:
+        # Occasionally do a quick tail flap right before turning head out (~40% of replies)
+        if random.random() < 0.4:
+            body.backward(1.0)
+            time.sleep(0.3)
+            body.stop()
+            time.sleep(0.05)
+
         body.forward(1.0)    # bend Billy's head/body out fully while speaking
         time.sleep(0.25)     # brief head start so Billy turns toward you as he begins talking
         player = subprocess.Popen(["aplay", "-D", SPEAKER_DEVICE, "-q", wav_path])
@@ -243,6 +251,13 @@ def speak(text):
                 open_streak = 0
             time.sleep(max(0, start + (idx + 1) * step / rate - time.time()))
         player.wait()
+
+        # Occasionally finish with a playful tail wag (~40% of replies)
+        if random.random() < 0.4:
+            body.stop()
+            time.sleep(0.1)
+            body.backward(1.0)
+            time.sleep(0.35)
     finally:
         mouth.stop()
         body.stop()

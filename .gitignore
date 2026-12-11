@@ -7,6 +7,10 @@ billy-env/
 # Secrets & keys
 .env
 *.ppn
+gmail_credentials.json
+gmail_token.json
+mcp_servers.json
+billy_memory.json
 
 # Audio / models / temp
 *.wav

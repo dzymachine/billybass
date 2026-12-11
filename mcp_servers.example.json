@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "gmail": {
+      "command": "python3",
+      "args": ["gmail_mcp_server.py"]
+    }
+  }
+}

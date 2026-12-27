@@ -30,7 +30,7 @@ LIVE_MODELS = [
     if m
 ]
 # Built-in Gemini Live voices: Puck (lively/witty), Charon, Kore, Fenrir (deep), Aoede
-LIVE_VOICE_NAME = os.environ.get("BILLY_LIVE_VOICE", "Charon")
+LIVE_VOICE_NAME = os.environ.get("BILLY_LIVE_VOICE", "Orus")
 LIVE_SILENCE_MS = int(os.environ.get("BILLY_LIVE_SILENCE_MS", "280"))
 LIVE_PREFIX_PADDING_MS = int(os.environ.get("BILLY_LIVE_PREFIX_PADDING_MS", "60"))
 

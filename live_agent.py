@@ -146,6 +146,7 @@ class GeminiLiveSession:
         model_name: str,
         timeout_s: float = CONVERSATION_TIMEOUT,
         resume_handle: str | None = None,
+        greeting_prompt: str | None = None,
     ) -> str | None:
         client = self._create_live_client()
         config = self._build_config(model_name, resume_handle=resume_handle)
@@ -171,19 +172,16 @@ class GeminiLiveSession:
             tag = "Reconnected" if resume_handle else "Connected"
             print(f"  [Live] {tag} to {model_name} in {(time.perf_counter() - t_conn)*1000:.0f}ms (voice={LIVE_VOICE_NAME}, echo={self.echo_mode})")
 
-            # Greet the user right away when woken up (instead of waiting in silence)
+            # Greet the user right away when woken up or right after a hot-reload
             if greeting_in_flight:
+                prompt_text = greeting_prompt or (
+                    "Hey Billy! [The user just woke you up with the wake word. "
+                    "Greet them warmly in 2 to 5 words, like 'Hey! How's it going?']"
+                )
                 await session.send_client_content(
                     turns=types.Content(
                         role="user",
-                        parts=[
-                            types.Part(
-                                text=(
-                                    "Hey Billy! [The user just woke you up with the wake word. "
-                                    "Greet them warmly in 2 to 5 words, like 'Hey! How's it going?']"
-                                )
-                            )
-                        ],
+                        parts=[types.Part(text=prompt_text)],
                     ),
                     turn_complete=True,
                 )
@@ -439,7 +437,11 @@ class GeminiLiveSession:
 
         return latest_resume_handle if reconnect_needed and not goodbye_requested else None
 
-    def run_conversation(self, timeout_s: float = CONVERSATION_TIMEOUT) -> bool:
+    def run_conversation(
+        self,
+        timeout_s: float = CONVERSATION_TIMEOUT,
+        greeting_prompt: str | None = None,
+    ) -> bool:
         """
         Run a full multi-turn live conversation until goodbye or idle timeout.
         Auto-reconnects seamlessly if Google's Live server drops with 1011/1006.
@@ -461,6 +463,7 @@ class GeminiLiveSession:
                             model_name,
                             timeout_s=timeout_s,
                             resume_handle=resume_handle,
+                            greeting_prompt=greeting_prompt if resume_handle is None else None,
                         )
                     )
                     self.active_model_idx = idx

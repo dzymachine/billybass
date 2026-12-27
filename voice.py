@@ -165,6 +165,12 @@ class PersistentMicStream:
         proc = self._proc
         if proc and proc.poll() is None:
             proc.terminate()
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if self._thread and self._thread.is_alive() and threading.current_thread() is not self._thread:
+            self._thread.join(timeout=1.0)
 
 
 class RealtimeSpeaker:
@@ -192,6 +198,8 @@ class RealtimeSpeaker:
         self._live_q: queue.Queue[bytes | None] = queue.Queue()
         self._live_worker: threading.Thread | None = None
         self._live_rate = LIVE_OUT_SAMPLE_RATE
+        self._turn_idle_event = threading.Event()
+        self._turn_idle_event.set()
 
     def _ensure_player(self, sample_rate: int) -> subprocess.Popen:
         if self._proc and self._proc.poll() is None and self._proc_rate == sample_rate:
@@ -272,6 +280,7 @@ class RealtimeSpeaker:
                 break
         # Kill active aplay buffer so ALSA drops queued samples immediately
         self._kill_player()
+        self._turn_idle_event.set()
 
     def play_chunks(
         self,
@@ -378,6 +387,7 @@ class RealtimeSpeaker:
     def push_live_pcm(self, pcm_bytes: bytes):
         if self.enabled and pcm_bytes:
             # Flip speaking flag synchronously BEFORE audio hits ALSA so mic mutes with 0ms race window
+            self._turn_idle_event.clear()
             self.is_speaking = True
             self._live_q.put(pcm_bytes)
 
@@ -385,10 +395,21 @@ class RealtimeSpeaker:
         """Signal end of a single Gemini Live turn (closes mouth cleanly, keeps worker warm)."""
         if self.enabled:
             self._live_q.put(b"__TURN_END__")
+        else:
+            self._turn_idle_event.set()
+
+    def wait_until_idle(self, timeout: float = 10.0) -> bool:
+        """Block until queued live audio finishes playing cleanly."""
+        if not self.enabled:
+            return True
+        return self._turn_idle_event.wait(timeout=timeout)
 
     def stop_live_stream(self):
         self.interrupt()
         self._live_q.put(None)
+        if self._live_worker and self._live_worker.is_alive() and threading.current_thread() is not self._live_worker:
+            self._live_worker.join(timeout=1.5)
+        self._turn_idle_event.set()
 
     def _live_consumer_loop(self):
         slice_bytes_len = int(self._live_rate * SLICE_SECONDS) * 2
@@ -425,6 +446,7 @@ class RealtimeSpeaker:
                     self.motors.end_speaking_async(post_wag=(random.random() < 0.25))
                 start_play = None
                 slices_played = 0
+                self._turn_idle_event.set()
                 continue
 
             if self._abort_event.is_set():

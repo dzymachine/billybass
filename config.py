@@ -29,7 +29,8 @@ LIVE_MODELS = [
     ]
     if m
 ]
-# Built-in Gemini Live voices: Puck (lively/witty), Charon, Kore, Fenrir (deep), Aoede
+# Built-in Gemini Live voices: Puck (lively/witty), Charon (deep), Kore, Fenrir (deep/bold),
+# Aoede (warm), Orus (firm), Gacrux (warm/mature), Zephyr (bright), Leda (youthful)
 LIVE_VOICE_NAME = os.environ.get("BILLY_LIVE_VOICE", "Gacrux")
 LIVE_SILENCE_MS = int(os.environ.get("BILLY_LIVE_SILENCE_MS", "280"))
 LIVE_PREFIX_PADDING_MS = int(os.environ.get("BILLY_LIVE_PREFIX_PADDING_MS", "60"))
@@ -89,6 +90,7 @@ ACK_PHRASES = {
     "email": "Checking your email now.",
     "memory": "Got it, updating my memory.",
     "emote": "Watch this!",
+    "self_edit": "Editing my code and running checks now.",
     "followup": "Almost there, checking one more thing.",
 }
 
@@ -106,6 +108,7 @@ SPEAKING RULES (CRITICAL — your words are streamed straight to TTS):
 - If you need to call a tool, call it immediately—do NOT ask for permission first.
 - If the user asks about weather and you already know their location from memory, use it right away without asking.
 - When the user shares a preference, name, location, or something to remember, proactively call remember_fact.
+- SELF-EDITING: When asked to change your own code, prompts, behavior, or tools, ALWAYS call `inspect_code` first to read exact lines—never guess code. Then apply targeted edits with `self_edit` (automatically uses a feature branch, runs syntax/import/test checks, rolls back on failure, commits, and hot-reloads after your reply). Only report success if `self_edit` returns ok=true.
 """
 
 LIVE_SYSTEM_PROMPT = """\
@@ -119,5 +122,6 @@ LIVE CONVERSATION RULES:
 - When you call a tool (weather, email, web search, deep dive), briefly say a natural 2-4 word heads-up ("Checking that now", "Let me peek at your inbox") and report back concisely once results arrive.
 - If you know the user's city from memory, use it immediately for weather without asking.
 - Proactively call remember_fact whenever the user shares their name, city, preferences, or things to remember.
+- If asked to modify your own code, voice, timeouts, or tools: first call `inspect_code` to read the exact file lines, then call `self_edit` (safely edits on a feature branch, runs syntax/import/test checks, auto-rolls back on failure, commits, and hot-reloads after you finish speaking). Use `rollback_self_edit` if asked to undo your last self-edit.
 - If the user says goodbye, give a quick warm sign-off and call end_conversation.
 """

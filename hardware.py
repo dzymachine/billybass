@@ -72,6 +72,19 @@ class MotorController:
         with self._body_lock:
             self._body_stop()
 
+    def close(self):
+        """Stop motors and release GPIO pins cleanly (safe before os.execv hot-reload)."""
+        self.stop_all()
+        if not self.enabled:
+            return
+        for dev in (self.mouth, self.body):
+            close_fn = getattr(dev, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
     def nod(self):
         """Quick tail flap to show Billy heard the wake word (blocking)."""
         with self._body_lock:

@@ -22,19 +22,24 @@ class _DummyMotor:
 
 class MotorController:
     """
-    Thread-safe, brownout-conscious motor controller for Billy Bass on Raspberry Pi 3.
+    Thread-safe, brownout-conscious, non-blocking motor controller for Billy Bass on Raspberry Pi 3.
 
-    Brownout protections:
-    - All body/emote motions are serialized under a lock so motors don't fight or stack spikes.
-    - Direction reversals on the body motor always include a brief stop/settle pause (80ms)
-      to avoid inductive/shoot-through current spikes on the Pi 3 5V rail.
+    Latency & brownout design:
+    - Body and mouth locks are separated so head turns never block audio playback or mouth sync.
+    - `nod_async`, `begin_speaking_async`, and `end_speaking_async` return in <1ms so motors
+      move in parallel with audio (saving 220-580ms before speech and 420ms after speech).
+    - `interrupt_speaking()` snaps the mouth shut in <1ms for instant barge-in.
+    - Direction reversals on the body motor still include an 80ms stop/settle pause to avoid
+      inductive/shoot-through spikes on the Pi 3 5V rail.
     - Graceful mock fallback when running in --text mode or off-Pi (e.g., on Mac).
     """
 
     def __init__(self, enabled: bool = True):
         self.enabled = bool(enabled and Motor is not None)
-        self._lock = threading.Lock()
-        self._body_dir = None
+        self._body_lock = threading.Lock()
+        self._mouth_lock = threading.Lock()
+        self._body_dir: str | None = None
+        self._speaking = False
         if self.enabled:
             self.body = Motor(**BODY_PINS)
             self.mouth = Motor(**MOUTH_PINS)
@@ -61,68 +66,118 @@ class MotorController:
         self._body_dir = None
 
     def stop_all(self):
-        with self._lock:
+        self._speaking = False
+        with self._mouth_lock:
             self.mouth.stop()
+        with self._body_lock:
             self._body_stop()
 
     def nod(self):
-        """Quick tail flap to show Billy heard the wake word."""
-        with self._lock:
+        """Quick tail flap to show Billy heard the wake word (blocking)."""
+        with self._body_lock:
             self._safe_body_direction("backward", 1.0)
-            time.sleep(0.4)
+            time.sleep(0.32)
             self._body_stop()
+
+    def nod_async(self):
+        """Non-blocking wake-word tail flap so mic listening starts with 0ms delay."""
+        if not self.enabled:
+            return
+        threading.Thread(target=self.nod, daemon=True).start()
 
     def thinking_twitch(self):
         """Subtle, low-power tail twitch to show Billy is working on a tool."""
-        if not self._lock.acquire(blocking=False):
-            return  # skip if already moving (e.g., speaking)
+        if not self.enabled or not self._body_lock.acquire(blocking=False):
+            return
         try:
             self._safe_body_direction("backward", 0.85)
-            time.sleep(0.18)
+            time.sleep(0.16)
             self._body_stop()
         finally:
-            self._lock.release()
+            self._body_lock.release()
 
-    def begin_speaking(self, pre_flap: bool = False):
-        """Turn head out toward the user before audio starts."""
-        self._lock.acquire()
-        try:
+    def _turn_head_out(self, pre_flap: bool = False):
+        with self._body_lock:
+            if not self._speaking:
+                return
             if pre_flap:
                 self._safe_body_direction("backward", 1.0)
-                time.sleep(0.28)
+                time.sleep(0.22)
                 self._body_stop()
                 time.sleep(0.08)
+                if not self._speaking:
+                    return
             self._safe_body_direction("forward", 1.0)
-            time.sleep(0.22)
-        except Exception:
-            self.mouth.stop()
-            self._body_stop()
-            self._lock.release()
-            raise
 
-    def set_mouth(self, is_open: bool):
-        """Open or close the mouth while `begin_speaking` holds the lock."""
+    def begin_speaking(self, pre_flap: bool = False):
+        """Turn head out toward the user (synchronous, legacy compatibility)."""
+        self._speaking = True
+        self._turn_head_out(pre_flap=pre_flap)
+
+    def begin_speaking_async(self, pre_flap: bool = False):
+        """
+        Start turning Billy's head out in parallel while audio begins immediately.
+        Eliminates 220-580ms of dead air before the first syllable.
+        """
+        self._speaking = True
         if not self.enabled:
             return
-        if is_open:
-            self.mouth.backward(MOUTH_SPEED)
-        else:
-            self.mouth.stop()
+        threading.Thread(
+            target=self._turn_head_out,
+            kwargs={"pre_flap": pre_flap},
+            daemon=True,
+        ).start()
 
-    def end_speaking(self, post_wag: bool = False):
-        """Finish speaking and release the motor lock."""
-        try:
+    def set_mouth(self, is_open: bool):
+        """Open or close the mouth immediately (never blocked by body motor)."""
+        if not self.enabled:
+            return
+        with self._mouth_lock:
+            if is_open:
+                self.mouth.backward(MOUTH_SPEED)
+            else:
+                self.mouth.stop()
+
+    def interrupt_speaking(self):
+        """Instant <1ms mouth snap-shut on user barge-in."""
+        self._speaking = False
+        if not self.enabled:
+            return
+        with self._mouth_lock:
             self.mouth.stop()
+        # Keep head turned briefly if user is mid-sentence; body releases on end_speaking
+
+    def _finish_speaking_body(self, post_wag: bool = False):
+        with self._body_lock:
+            if self._speaking:
+                return  # a new utterance started before cleanup ran
             if post_wag:
                 self._body_stop()
-                time.sleep(0.1)
-                self._safe_body_direction("backward", 1.0)
-                time.sleep(0.32)
-        finally:
-            self.mouth.stop()
+                time.sleep(0.08)
+                if not self._speaking:
+                    self._safe_body_direction("backward", 1.0)
+                    time.sleep(0.26)
             self._body_stop()
-            if self._lock.locked():
-                self._lock.release()
+
+    def end_speaking(self, post_wag: bool = False):
+        """Finish speaking (synchronous)."""
+        self._speaking = False
+        with self._mouth_lock:
+            self.mouth.stop()
+        self._finish_speaking_body(post_wag=post_wag)
+
+    def end_speaking_async(self, post_wag: bool = False):
+        """Snap mouth shut immediately and relax/wag body asynchronously (0ms listen delay)."""
+        self._speaking = False
+        with self._mouth_lock:
+            self.mouth.stop()
+        if not self.enabled:
+            return
+        threading.Thread(
+            target=self._finish_speaking_body,
+            kwargs={"post_wag": post_wag},
+            daemon=True,
+        ).start()
 
     def emote(self, action: str) -> str:
         """
@@ -134,37 +189,37 @@ class MotorController:
             print(f"[Hardware mock] Emote: {act}")
             return f"Performed emote: {act} (mock mode)."
 
-        with self._lock:
+        with self._body_lock:
             try:
                 if act in ("tail_wag", "wag", "nod"):
                     self._safe_body_direction("backward", 1.0)
-                    time.sleep(0.35)
+                    time.sleep(0.32)
                     self._body_stop()
                 elif act in ("head_turn", "look", "turn"):
                     self._safe_body_direction("forward", 1.0)
-                    time.sleep(0.7)
+                    time.sleep(0.65)
                     self._body_stop()
                 elif act in ("excited", "happy", "dance"):
-                    # Two brief tail flaps with pauses so Pi 3 power stays stable
                     for _ in range(2):
                         self._safe_body_direction("backward", 0.95)
-                        time.sleep(0.22)
+                        time.sleep(0.20)
                         self._body_stop()
-                        time.sleep(0.14)
+                        time.sleep(0.12)
                 elif act == "double_take":
                     self._safe_body_direction("forward", 1.0)
-                    time.sleep(0.35)
+                    time.sleep(0.32)
                     self._body_stop()
-                    time.sleep(0.15)
+                    time.sleep(0.12)
                     self._safe_body_direction("forward", 1.0)
-                    time.sleep(0.35)
+                    time.sleep(0.32)
                     self._body_stop()
                 else:
                     self._safe_body_direction("backward", 0.95)
-                    time.sleep(0.3)
+                    time.sleep(0.28)
                     self._body_stop()
                     act = "tail_wag"
             finally:
-                self.mouth.stop()
+                with self._mouth_lock:
+                    self.mouth.stop()
                 self._body_stop()
         return f"Performed emote: {act}."

@@ -1,60 +1,57 @@
 # AI Billy Bass
 
-Voice-activated, low-latency AI agent inside a Big Mouth Billy Bass powered by a Raspberry Pi 3, `openWakeWord`, Google Gemini (`google-genai`, native audio + function calling), streaming ElevenLabs TTS, MCP, and a TB6612FNG dual motor driver.
+Voice-activated, ultra-low-latency AI agent inside a Big Mouth Billy Bass powered by a Raspberry Pi 3, `openWakeWord`, **Gemini Live API** (full-duplex native speech-to-speech), streaming ElevenLabs WebSocket TTS fallback, MCP, and a TB6612FNG dual motor driver.
 
-## Agent Capabilities
-- **MCP Integration (`mcp_client.py`)** — Connect Billy to email (Gmail/IMAP) or any other MCP server via **Streamable HTTP** (recommended for Pi 3 to offload RAM) or **stdio** (`mcp_servers.json`).
-- **Live Weather (`get_weather`)** — Fast Open-Meteo lookup (no API key needed) with geocoding cache + remembered home city.
-- **Web Search (`web_search`)** — Live Google Search grounding for quick facts, news, and scores.
-- **Topic Deep Dives (`deep_dive`)** — Escalates to a deeper Gemini model + Google Search grounding when you're curious about a topic, then offers follow-up threads.
-- **Persistent Small Memory (`billy_memory.json`)** — Remembers your name, city, preferences, and notes across reboots.
-- **Self-Emotes (`emote`)** — Brownout-safe motor animations (`tail_wag`, `head_turn`, `excited`, `double_take`, `nod`) serialized with reversal settle pauses to protect the Pi 3 power rail.
-
-## Low-Latency Architecture (Pi 3 Friendly)
-- **Zero-wait Streaming TTS**: Pipes ElevenLabs `/stream` PCM directly into `aplay` stdin while computing 60ms RMS slices in real time for mouth sync (~300ms time-to-first-audio).
-- **Pre-cached Instant Acks + Parallel Tool Execution**: When Billy calls a tool (email, weather, search), a locally cached PCM phrase (`~/.cache/billy_acks/`) plays in `<50ms` **concurrently** while the tool executes on another thread—giving instant CLI-agent feedback with zero dead air.
-- **Fast Router + Smart Escalation**: Simple turns stay on `gemini-3.1-flash-lite` (`minimal` thinking); `deep_dive` escalates to stronger models on demand.
-- **Zero Heavy Dependencies**: Pure Python MCP client + `google-genai` + `requests` + `numpy`.
+## Ultra-Low-Latency Voice Architecture (~250–450ms)
+1. **Default Mode (`--mode live`) — Gemini Live Native Speech-to-Speech**:
+   - **Zero STT hop, zero TTS hop**: streams 16kHz PCM mic frames continuously *while you speak* over a persistent WebSocket and plays 24kHz native audio straight to Billy's speaker with 40ms RMS mouth-sync.
+   - **True human cadence & rapport**: natural inflection, pacing, humor, and **instant `<20ms` barge-in** (interrupt Billy mid-sentence and he stops immediately).
+   - **Async tool calling**: Gmail MCP, weather, web search, deep dive, memory, and emotes run concurrently while Billy talks naturally.
+   - **Automatic fallback**: if no Live model is reachable, seamlessly falls back to streaming pipeline mode.
+2. **Custom Voice Mode (`--mode pipeline`) — Streaming Gemini → ElevenLabs WebSocket**:
+   - Pipes `generate_content_stream()` tokens straight into ElevenLabs `stream-input` WebSocket so Billy starts speaking after the **first clause** instead of waiting for the full reply.
+3. **Zero-Dead-Air Hardware & Audio Layer**:
+   - **Single persistent `arecord` mic stream** + rolling pre-buffer: eliminates ~700ms post-wake-word gap and never clips your first word.
+   - **Persistent `aplay` speaker worker**: zero subprocess spawn latency per utterance.
+   - **Non-blocking motors (`nod_async`, `begin_speaking_async`, `end_speaking_async`)**: eliminates 220–580ms blocking motor sleeps before audio and 420ms after audio while keeping Pi 3 brownout protection.
+   - **Adaptive noise-floor + 340ms VAD endpointing** (optional `webrtcvad` support).
 
 ## Files
-- `billy.py` — main voice & `--text` CLI entrypoint
-- `agent.py` — multi-step Gemini function-calling agent loop
+- `billy.py` — main voice (`--mode live|pipeline`) & `--text` CLI entrypoint
+- `live_agent.py` — full-duplex Gemini Live API native speech-to-speech engine + barge-in + async tools
+- `agent.py` — streaming Gemini function-calling agent (`run_turn_streaming` + `run_turn`)
+- `voice.py` — persistent mic/speaker streams, adaptive VAD, 40ms mouth-sync, ElevenLabs WebSocket TTS, cached acks
+- `hardware.py` — non-blocking, brownout-protected, interruptible motor controller (with mock mode)
 - `tools.py` — weather, web search, deep dive, memory, emote, and MCP tool bridge
 - `mcp_client.py` — lightweight pure-Python MCP client (stdio & Streamable HTTP)
-- `gmail_mcp_server.py` — ultra-lightweight (~20MB RAM) pure-Python Gmail MCP server (`list_unread_emails`, `search_emails`, `read_email`, `draft_email`, `send_email`)
-- `voice.py` — wake-word, mic capture, streaming ElevenLabs TTS, cached instant acks
-- `hardware.py` — thread-safe, brownout-protected motor controller (with mock mode)
+- `gmail_mcp_server.py` — ultra-lightweight (~20MB RAM) pure-Python Gmail MCP server
 - `memory.py` — lightweight JSON persistent memory store
-- `config.py` — models, audio devices, GPIO pins, and system prompt
-- `mcp_servers.example.json` — copy to `mcp_servers.json` to enable Gmail MCP
-- `motor_test.py` / `test_voice.py` / `bench_gemini.py` — standalone hardware & latency tests
-
-## Gmail MCP Setup (Pi 3 Friendly)
-1. In **Google Cloud Console**, enable the **Gmail API**, create an **OAuth Client ID (Desktop app)**, and download the JSON as `gmail_credentials.json` in this folder.
-2. On your Mac (or any machine with a browser), run one-time OAuth:
-   ```bash
-   python3 gmail_mcp_server.py --auth
-   ```
-   This creates `gmail_token.json`.
-3. Copy `gmail_token.json` to your Raspberry Pi's `billybass` folder (it's gitignored so it never gets pushed to GitHub) and enable MCP:
-   ```bash
-   cp mcp_servers.example.json mcp_servers.json
-   pip install -r requirements.txt
-   ```
+- `config.py` — live & pipeline models, echo/barge-in tuning, audio devices, GPIO pins, and system prompts
+- `bench_latency.py` — automated latency benchmark proving exact per-stage speedups
 
 ## Usage
 ```bash
-# On the Raspberry Pi (full voice + motors):
+# Default ultra-fast Gemini Live native speech-to-speech on Pi:
 python3 billy.py
 
-# Test the agent in your terminal (Mac or Pi SSH, no mic/GPIO required):
+# Use custom ElevenLabs voice with streaming Gemini -> WS TTS:
+python3 billy.py --mode pipeline
+
+# Echo mode tuning if room acoustics cause false barge-in:
+python3 billy.py --echo-mode half_duplex   # or barge_in (default) / aec
+
+# Test in terminal (Mac or Pi SSH, no mic/GPIO required):
 python3 billy.py --text
 
-# Type in CLI, hear Billy speak & move on the Pi:
-python3 billy.py --text --speak
+# Run local latency benchmark suite:
+python3 bench_latency.py
 ```
 
 ## Environment Variables
-- `GEMINI_API_KEY` — Google AI Studio / Gemini API key
-- `ELEVENLABS_API_KEY` — ElevenLabs API key for streaming text-to-speech
-- `BILLY_LOCATION` — *(optional)* default city for weather (or just tell Billy *"remember I live in Seattle"*)
+- `GEMINI_API_KEY` — Google AI Studio / Gemini API key (required for both Live and Pipeline modes)
+- `ELEVENLABS_API_KEY` — ElevenLabs API key (only needed for `--mode pipeline` or cached ack clips)
+- `BILLY_MODE` — `live` (default) or `pipeline`
+- `BILLY_LIVE_VOICE` — Gemini Live voice (`Puck`, `Charon`, `Kore`, `Fenrir`, `Aoede`)
+- `BILLY_LIVE_MODEL` — override Gemini Live model ID
+- `BILLY_ECHO_MODE` — `barge_in` (default), `half_duplex`, or `aec`
+- `BILLY_LOCATION` — *(optional)* default city for weather

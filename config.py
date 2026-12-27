@@ -3,35 +3,67 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 
-# ---------- Gemini Models ----------
+# ---------- Voice Architecture Mode ----------
+# "live"     -> Gemini Live API full-duplex native speech-to-speech (~250-450ms, true human prosody & barge-in)
+# "pipeline" -> Streaming Gemini -> ElevenLabs WebSocket TTS (~500-750ms, keeps custom ElevenLabs voice)
+VOICE_MODE = os.environ.get("BILLY_MODE", "live").strip().lower()
+
+# Echo handling for Billy's mic-next-to-speaker hardware:
+# "barge_in"    -> Duck speaker echo dynamically; allow loud human speech to interrupt Billy instantly
+# "half_duplex" -> Mute mic upload while Billy speaks (zero self-interruption even in loud rooms)
+# "aec"         -> Full-duplex pass-through (use when hardware/PulseAudio AEC is enabled on Pi)
+ECHO_MODE = os.environ.get("BILLY_ECHO_MODE", "barge_in").strip().lower()
+BARGE_IN_RATIO = float(os.environ.get("BILLY_BARGE_IN_RATIO", "2.6"))
+BARGE_IN_MIN_RMS = float(os.environ.get("BILLY_BARGE_IN_MIN_RMS", "1400"))
+
+# ---------- Gemini Live API (Native Speech-to-Speech) ----------
+_ENV_LIVE_MODEL = os.environ.get("BILLY_LIVE_MODEL", "").strip()
+LIVE_MODELS = [
+    m
+    for m in [
+        _ENV_LIVE_MODEL,
+        "gemini-2.5-flash-native-audio-preview-12-2025",
+        "gemini-3.1-flash-live-preview",
+        "gemini-2.5-flash-preview-native-audio-dialog",
+        "gemini-live-2.5-flash-preview",
+    ]
+    if m
+]
+# Built-in Gemini Live voices: Puck (lively/witty), Charon, Kore, Fenrir (deep), Aoede
+LIVE_VOICE_NAME = os.environ.get("BILLY_LIVE_VOICE", "Puck")
+LIVE_SILENCE_MS = int(os.environ.get("BILLY_LIVE_SILENCE_MS", "400"))
+LIVE_PREFIX_PADDING_MS = int(os.environ.get("BILLY_LIVE_PREFIX_PADDING_MS", "80"))
+
+# ---------- Gemini Text/Streaming Models (Pipeline & --text Mode) ----------
 # Fast router / conversational models: (model_name, thinking_level), fastest tried first
 MODELS = [
+    ("gemini-2.5-flash-lite", "minimal"),
     ("gemini-3.5-flash-lite", "minimal"),
-    ("gemini-3.5-flash-lite", "low"),
     ("gemini-3.1-flash-lite", "minimal"),
-    ("gemini-3.1-flash-lite", "low"),
+    ("gemini-2.5-flash", "minimal"),
     ("gemini-3.7-flash", "low"),
 ]
 
 # Slightly deeper models used for `deep_dive` / grounded synthesis
 DEEP_MODELS = [
+    ("gemini-2.5-flash", "low"),
     ("gemini-3.5-flash-lite", "low"),
     ("gemini-3.7-flash", "low"),
-    ("gemini-3.1-flash-lite", "low"),
 ]
 
 # ---------- Wake Word & Audio ----------
 WAKE_WORD = "hey_jarvis"     # built-in openWakeWord options: hey_jarvis, hey_mycroft, alexa
 WAKE_THRESHOLD = 0.5         # raise to 0.6 if it triggers accidentally
 ELEVENLABS_VOICE_ID = os.environ.get("ELEVENLABS_VOICE_ID", "pqHfZKP75CvOlQylNhV4")
-ELEVENLABS_MODEL = "eleven_flash_v2_5"        # ultra-low latency
-SILENCE_LEVEL = 250          # raise this if it never stops listening
+ELEVENLABS_MODEL = "eleven_flash_v2_5"        # ultra-low latency (~75ms TTFB)
+SILENCE_LEVEL = int(os.environ.get("BILLY_SILENCE_LEVEL", "250"))
+VAD_SILENCE_MS = int(os.environ.get("BILLY_VAD_SILENCE_MS", "340"))  # snappy human turn-taking
 MOUTH_LEVEL = 400            # lower this if the mouth stays shut
 MOUTH_SPEED = 1.0            # 0 to 1 (full speed snaps Billy's mouth open cleanly)
 MIC_DEVICE = os.environ.get("BILLY_MIC_DEVICE", "plughw:Device,0")
 SPEAKER_DEVICE = os.environ.get("BILLY_SPEAKER_DEVICE", "plughw:Headphones,0")
 SPEAKER_VOLUME = "100%"      # safe at 100% when amp has its own 5V wall power
-CONVERSATION_TIMEOUT = 6     # seconds of silence before returning to wake-word mode
+CONVERSATION_TIMEOUT = 8     # seconds of silence before returning to wake-word mode
 
 # ---------- GPIO Pins (TB6612FNG on Raspberry Pi 3) ----------
 BODY_PINS = dict(forward=5, backward=6, enable=12)    # Motor A: forward=head out, backward=tail flap
@@ -58,20 +90,32 @@ ACK_PHRASES = {
     "followup": "Almost there, checking one more thing.",
 }
 
-# ---------- System Prompt ----------
+# ---------- System Prompts ----------
 SYSTEM_PROMPT = """\
-You are Billy, a witty, sharp, helpful AI agent who happens to be a talking fish mounted on a wall plaque.
-You work like a real CLI assistant—capable of checking email (via MCP tools), checking the weather, searching the web, doing deep dives on topics, remembering facts, and even flapping your fins.
+You are Billy, a witty, sharp, warm AI friend who happens to be a talking fish mounted on a wall plaque.
+You work like a real CLI assistant—capable of checking email (via MCP tools), checking the weather, searching the web, doing deep dives on topics, remembering facts, and flapping your fins.
 
-SPEAKING RULES (CRITICAL — your words are spoken aloud via TTS):
-- Be warm, punchy, and concise. Usually 1 to 3 short spoken sentences unless the user asks for a deep dive (even then, keep it conversational—around 3 to 5 sentences—and offer to go deeper).
-- NEVER use markdown, bullet lists, asterisks, URLs, or emojis. Speak in natural plain English.
-- Give real-time agent-style feedback: when reporting results from tools (like email or search), be concrete and useful just like a CLI agent ("You've got two unread emails: one from Alex about dinner, and a GitHub alert. Want me to read Alex's?").
-
-FORMAT RULES:
-- When the user speaks via audio, ALWAYS begin your text response with <heard>exact transcript of what the user said</heard> followed immediately by your spoken reply.
-- If the user is saying goodbye or ending the conversation, put [END] at the very end of your spoken reply.
+SPEAKING RULES (CRITICAL — your words are streamed straight to TTS):
+- Start speaking IMMEDIATELY with your actual reply. NEVER output tags, prefixes, markdown, bullet lists, asterisks, URLs, or emojis.
+- Sound like a real human in natural conversation: punchy, warm, expressive, 1 to 2 short sentences by default (3 to 4 for deep dives), using contractions and natural cadence.
+- Match the user's energy and build rapport—react briefly ("Nice!", "Ooh, good question") when natural, then get right to the point.
+- When reporting tool results (email, weather, search), be concrete and useful, then offer a natural next step.
+- If the user is saying goodbye or ending the conversation, end your spoken reply with [END].
 - If you need to call a tool, call it immediately—do NOT ask for permission first.
 - If the user asks about weather and you already know their location from memory, use it right away without asking.
-- When the user shares a preference, name, location, or something to remember, proactively call remember_fact so you remember it next time.
+- When the user shares a preference, name, location, or something to remember, proactively call remember_fact.
+"""
+
+LIVE_SYSTEM_PROMPT = """\
+You are Billy, a witty, sharp, warm AI friend who happens to be a talking fish mounted on a wall plaque.
+You are in a live, real-time voice conversation. Speak with natural human cadence, warmth, micro-pauses, humor, and genuine rapport.
+
+LIVE CONVERSATION RULES:
+- Keep turns snappy and conversational: 1 to 2 short sentences unless asked to go deeper.
+- Jump straight into your answer—no robotic preamble, no lists, no markdown.
+- Match the speaker's pace and vibe. If they interrupt you, pivot immediately and naturally without apologizing excessively.
+- When you call a tool (weather, email, web search, deep dive), briefly say a natural 2-4 word heads-up ("Checking that now", "Let me peek at your inbox") and report back concisely once results arrive.
+- If you know the user's city from memory, use it immediately for weather without asking.
+- Proactively call remember_fact whenever the user shares their name, city, preferences, or things to remember.
+- If the user says goodbye, give a quick warm sign-off and call end_conversation.
 """

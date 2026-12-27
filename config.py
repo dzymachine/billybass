@@ -52,7 +52,11 @@ DEEP_MODELS = [
 ]
 
 # ---------- Wake Word & Audio ----------
-WAKE_WORD = str(BASE_DIR / "hey_billy.onnx")  # custom model (or built-in: hey_jarvis, hey_mycroft, alexa)
+_CUSTOM_WAKE = BASE_DIR / "hey_billy.onnx"
+WAKE_WORD = os.environ.get(
+    "BILLY_WAKE_WORD",
+    str(_CUSTOM_WAKE) if _CUSTOM_WAKE.exists() else "hey_jarvis",
+)
 WAKE_THRESHOLD = 0.5         # raise to 0.6 if it triggers accidentally
 ELEVENLABS_VOICE_ID = os.environ.get("ELEVENLABS_VOICE_ID", "pqHfZKP75CvOlQylNhV4")
 ELEVENLABS_MODEL = "eleven_flash_v2_5"        # ultra-low latency (~75ms TTFB)

@@ -71,7 +71,7 @@ class GeminiLiveSession:
         )
         return [types.Tool(function_declarations=decls)]
 
-    def _build_config(self, model_name: str) -> types.LiveConnectConfig:
+    def _build_config(self, model_name: str, resume_handle: str | None = None) -> types.LiveConnectConfig:
         kwargs: dict[str, Any] = dict(
             response_modalities=["AUDIO"],
             system_instruction=types.Content(
@@ -93,6 +93,12 @@ class GeminiLiveSession:
                     kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
                 except Exception:
                     pass
+
+        # Enable session resumption so any transient 1011 server drop reconnects seamlessly
+        if hasattr(types, "SessionResumptionConfig"):
+            kwargs["session_resumption"] = types.SessionResumptionConfig(
+                handle=resume_handle
+            )
 
         # Native voice selection
         if hasattr(types, "SpeechConfig") and hasattr(types, "VoiceConfig"):
@@ -134,31 +140,45 @@ class GeminiLiveSession:
         except Exception:
             return self.ai
 
-    async def _run_session_async(self, model_name: str, timeout_s: float = CONVERSATION_TIMEOUT):
+    async def _run_session_async(
+        self,
+        model_name: str,
+        timeout_s: float = CONVERSATION_TIMEOUT,
+        resume_handle: str | None = None,
+    ) -> str | None:
         client = self._create_live_client()
-        config = self._build_config(model_name)
+        config = self._build_config(model_name, resume_handle=resume_handle)
 
         t_conn = time.perf_counter()
         self.voice.speaker.start_live_stream(sample_rate=LIVE_OUT_SAMPLE_RATE)
 
         stop_event = asyncio.Event()
         goodbye_requested = False
+        tool_in_flight = False
+        latest_resume_handle: str | None = resume_handle
+        reconnect_needed = False
         last_activity_ts = time.perf_counter()
         last_user_speech_ts: float | None = None
+        first_user_speech_ts: float | None = None
         turn_first_audio_logged = False
         user_speaking_now = False
+        chunks_sent = 0
+        peak_mic_rms = 0.0
 
         async with client.aio.live.connect(model=model_name, config=config) as session:
-            print(f"  [Live] Connected to {model_name} in {(time.perf_counter() - t_conn)*1000:.0f}ms (voice={LIVE_VOICE_NAME}, echo={self.echo_mode})")
+            tag = "Reconnected" if resume_handle else "Connected"
+            print(f"  [Live] {tag} to {model_name} in {(time.perf_counter() - t_conn)*1000:.0f}ms (voice={LIVE_VOICE_NAME}, echo={self.echo_mode})")
 
             # Flush recent ~200ms pre-buffer so speech immediately after wake word isn't clipped!
-            for pre in self.voice.mic.recent_frames()[-6:]:
-                await session.send_realtime_input(
-                    audio=types.Blob(data=pre, mime_type="audio/pcm;rate=16000")
-                )
+            if not resume_handle:
+                for pre in self.voice.mic.recent_frames()[-6:]:
+                    await session.send_realtime_input(
+                        audio=types.Blob(data=pre, mime_type="audio/pcm;rate=16000")
+                    )
 
             async def _mic_sender():
-                nonlocal last_activity_ts, last_user_speech_ts, user_speaking_now
+                nonlocal last_activity_ts, last_user_speech_ts, first_user_speech_ts
+                nonlocal user_speaking_now, chunks_sent, peak_mic_rms
                 loop = asyncio.get_running_loop()
                 barge_streak = 0
                 noise_floor = float(SILENCE_LEVEL) * 0.6
@@ -169,19 +189,22 @@ class GeminiLiveSession:
                     except Exception:
                         continue
 
+                    # Pause outgoing audio while a tool call is executing (prevents 1011/1008 server crashes)
+                    if tool_in_flight:
+                        continue
+
                     frame = np.frombuffer(raw, dtype=np.int16)
                     rms = float(np.sqrt(np.mean(frame.astype(np.float32) ** 2)))
                     now = time.perf_counter()
                     speaking = self.voice.speaker.is_speaking
                     post_echo_guard = (now - self.voice.speaker._last_spoke_end) < 0.22
 
-                    payload = raw
                     if speaking or post_echo_guard:
                         if self.echo_mode == "half_duplex":
-                            payload = _SILENCE_FRAME
+                            # DO NOT send pure digital zeros (triggers Gemini 1011 internal error!); simply pause upload
                             barge_streak = 0
+                            continue
                         elif self.echo_mode == "barge_in":
-                            # Compare mic RMS against speaker output to distinguish real human barge-in from echo
                             echo_thresh = max(
                                 BARGE_IN_MIN_RMS,
                                 self.voice.speaker.last_output_rms * BARGE_IN_RATIO,
@@ -189,7 +212,6 @@ class GeminiLiveSession:
                             if rms > echo_thresh:
                                 barge_streak += 1
                                 if barge_streak >= 2:
-                                    # Real human interruption -> cut Billy's audio & mouth in <20ms!
                                     if speaking:
                                         print("  [Live] Barge-in detected -> interrupting Billy!")
                                         self.voice.speaker.interrupt()
@@ -197,15 +219,20 @@ class GeminiLiveSession:
                                     last_user_speech_ts = now
                                     user_speaking_now = True
                                 else:
-                                    payload = _SILENCE_FRAME
+                                    continue
                             else:
                                 barge_streak = 0
-                                payload = _SILENCE_FRAME
+                                continue
                         # else "aec": pass raw full-duplex audio straight through
                     else:
                         barge_streak = 0
                         adaptive_thresh = max(float(SILENCE_LEVEL), noise_floor * 2.1)
                         if rms > adaptive_thresh:
+                            if not user_speaking_now:
+                                first_user_speech_ts = now
+                                peak_mic_rms = rms
+                            else:
+                                peak_mic_rms = max(peak_mic_rms, rms)
                             last_activity_ts = now
                             last_user_speech_ts = now
                             user_speaking_now = True
@@ -215,49 +242,55 @@ class GeminiLiveSession:
 
                     try:
                         await session.send_realtime_input(
-                            audio=types.Blob(data=payload, mime_type="audio/pcm;rate=16000")
+                            audio=types.Blob(data=raw, mime_type="audio/pcm;rate=16000")
                         )
-                    except Exception:
+                        chunks_sent += 1
+                    except Exception as send_err:
+                        print(f"  [Live] Mic send stopped: {send_err}")
                         stop_event.set()
                         break
 
             async def _handle_tool_calls(tool_call):
-                nonlocal goodbye_requested, last_activity_ts
+                nonlocal goodbye_requested, last_activity_ts, tool_in_flight
                 loop = asyncio.get_running_loop()
                 fcs = list(getattr(tool_call, "function_calls", None) or [])
                 if not fcs:
                     return
 
+                tool_in_flight = True
                 names = [fc.name for fc in fcs]
                 print(f"  [Live Tool] Calling: {', '.join(names)}")
                 last_activity_ts = time.perf_counter()
 
-                async def _exec_one(fc):
-                    nonlocal goodbye_requested
-                    if fc.name == "end_conversation":
-                        goodbye_requested = True
-                        res = "Ending conversation cleanly after your sign-off."
-                    else:
-                        res = await loop.run_in_executor(
-                            self._tool_pool,
-                            self.tools.execute,
-                            fc.name,
-                            dict(fc.args or {}),
-                        )
-                    return types.FunctionResponse(
-                        id=fc.id,
-                        name=fc.name,
-                        response={"result": res},
-                    )
-
-                responses = await asyncio.gather(*(_exec_one(fc) for fc in fcs))
                 try:
+                    async def _exec_one(fc):
+                        nonlocal goodbye_requested
+                        if fc.name == "end_conversation":
+                            goodbye_requested = True
+                            res = "Ending conversation cleanly after your sign-off."
+                        else:
+                            res = await loop.run_in_executor(
+                                self._tool_pool,
+                                self.tools.execute,
+                                fc.name,
+                                dict(fc.args or {}),
+                            )
+                        return types.FunctionResponse(
+                            id=fc.id,
+                            name=fc.name,
+                            response={"result": res},
+                        )
+
+                    responses = await asyncio.gather(*(_exec_one(fc) for fc in fcs))
                     await session.send_tool_response(function_responses=list(responses))
                 except Exception as err:
                     print(f"  [Live Tool] Failed to send tool response: {err}")
+                finally:
+                    tool_in_flight = False
 
             async def _server_receiver():
                 nonlocal last_activity_ts, turn_first_audio_logged, last_user_speech_ts
+                nonlocal first_user_speech_ts, latest_resume_handle, reconnect_needed
                 in_transcript_buf: list[str] = []
                 out_transcript_buf: list[str] = []
 
@@ -271,6 +304,11 @@ class GeminiLiveSession:
                             if stop_event.is_set():
                                 break
                             now = time.perf_counter()
+
+                            # Track session resumption token for seamless reconnects
+                            res_upd = getattr(resp, "session_resumption_update", None)
+                            if res_upd and getattr(res_upd, "new_handle", None):
+                                latest_resume_handle = res_upd.new_handle
 
                             # 1. Server-initiated async tool calls
                             if getattr(resp, "tool_call", None):
@@ -312,7 +350,11 @@ class GeminiLiveSession:
                                                 in_transcript_buf.clear()
                                             if last_user_speech_ts is not None:
                                                 dt_ms = (now - last_user_speech_ts) * 1000
-                                                print(f"  [Latency] Live User-Stop -> First-Audio: {dt_ms:.0f}ms")
+                                                sp_ms = (last_user_speech_ts - first_user_speech_ts) * 1000 if first_user_speech_ts else 0
+                                                print(
+                                                    f"  [Latency] User-Stop->First-Audio={dt_ms:.0f}ms "
+                                                    f"(speech={sp_ms:.0f}ms, peak_rms={peak_mic_rms:.0f}, chunks={chunks_sent})"
+                                                )
                                         self.voice.speaker.push_live_pcm(inline.data)
                                         last_activity_ts = now
 
@@ -331,17 +373,16 @@ class GeminiLiveSession:
                                 print("  [Live] Listening...")
 
                         if not got_any:
-                            # WebSocket closed cleanly by server
                             stop_event.set()
                             break
                 except asyncio.CancelledError:
                     raise
                 except Exception as err:
                     if not stop_event.is_set():
-                        print(f"  [Live] Stream ended: {err}")
+                        print(f"  [Live] Stream ended ({type(err).__name__}): {err}")
+                    if "1011" in str(err) or "1006" in str(err):
+                        reconnect_needed = True
                     stop_event.set()
-                    if "1011" in str(err):
-                        raise
 
             async def _idle_watchdog():
                 while not stop_event.is_set():
@@ -350,6 +391,7 @@ class GeminiLiveSession:
                     if (
                         not self.voice.speaker.is_speaking
                         and not user_speaking_now
+                        and not tool_in_flight
                         and idle >= timeout_s
                     ):
                         print(f"(No speech for {timeout_s}s — returning to wake-word mode.)")
@@ -369,11 +411,13 @@ class GeminiLiveSession:
                 await asyncio.gather(*tasks, return_exceptions=True)
                 self.voice.speaker.end_live_turn()
 
+        return latest_resume_handle if reconnect_needed and not goodbye_requested else None
+
     def run_conversation(self, timeout_s: float = CONVERSATION_TIMEOUT) -> bool:
         """
         Run a full multi-turn live conversation until goodbye or idle timeout.
-        Tries configured `LIVE_MODELS` in order and sticks to the fastest working one.
-        Returns True if the Live session ran, False if no Live model could connect (caller can fall back).
+        Auto-reconnects seamlessly if Google's Live server drops with 1011/1006.
+        Returns True if the Live session ran, False if no Live model could connect.
         """
         if not LIVE_MODELS:
             return False
@@ -384,8 +428,20 @@ class GeminiLiveSession:
         for idx in order:
             model_name = LIVE_MODELS[idx]
             try:
-                asyncio.run(self._run_session_async(model_name, timeout_s=timeout_s))
-                self.active_model_idx = idx
+                resume_handle = None
+                for attempt in range(3):
+                    next_handle = asyncio.run(
+                        self._run_session_async(
+                            model_name,
+                            timeout_s=timeout_s,
+                            resume_handle=resume_handle,
+                        )
+                    )
+                    self.active_model_idx = idx
+                    if next_handle is None:
+                        return True
+                    print(f"  [Live] Auto-reconnecting session (attempt {attempt + 2}/3)...")
+                    resume_handle = next_handle
                 return True
             except KeyboardInterrupt:
                 raise

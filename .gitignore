@@ -17,6 +17,7 @@ billy_memory.json
 *.onnx
 *.onnx.json
 models/
+.billy_reload_state.json
 
 # OS
 .DS_Store

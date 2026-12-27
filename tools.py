@@ -1,3 +1,4 @@
+import json
 import time
 from typing import Any, Callable
 
@@ -9,6 +10,7 @@ from config import DEEP_MODELS, DEFAULT_LOCATION, MODELS
 from hardware import MotorController
 from mcp_client import MCPManager
 from memory import BillyMemory
+from self_edit import SelfEditor
 
 # WMO Weather interpretation codes for Open-Meteo
 _WMO_CODES = {
@@ -89,11 +91,13 @@ class ToolRegistry:
         memory: BillyMemory,
         motors: MotorController,
         mcp: MCPManager,
+        self_editor: SelfEditor | None = None,
     ):
         self.ai = ai
         self.memory = memory
         self.motors = motors
         self.mcp = mcp
+        self.self_editor = self_editor or SelfEditor()
         self.http = requests.Session()
         self._geo_cache: dict[str, tuple[float, float, str]] = {}
 
@@ -104,11 +108,16 @@ class ToolRegistry:
             "remember_fact": self._tool_remember_fact,
             "forget_fact": self._tool_forget_fact,
             "emote": self._tool_emote,
+            "inspect_code": self._tool_inspect_code,
+            "self_edit": self._tool_self_edit,
+            "rollback_self_edit": self._tool_rollback_self_edit,
         }
 
     def ack_category_for(self, tool_name: str) -> str:
         """Map a tool name to a pre-cached <50ms spoken acknowledgment clip."""
         low = tool_name.lower()
+        if "self_edit" in low:
+            return "self_edit"
         if "weather" in low:
             return "weather"
         if "deep_dive" in low:
@@ -125,7 +134,7 @@ class ToolRegistry:
 
     def is_instant_tool(self, tool_name: str) -> bool:
         """Tools that finish in <10ms don't need a spoken 'on it' filler clip."""
-        return tool_name in ("remember_fact", "forget_fact", "emote")
+        return tool_name in ("remember_fact", "forget_fact", "emote", "inspect_code")
 
     def gemini_tools(self) -> list[types.Tool]:
         """Build Gemini FunctionDeclarations for all built-in + MCP tools."""
@@ -220,6 +229,99 @@ class ToolRegistry:
                         ),
                     },
                     required=["action"],
+                ),
+            ),
+            types.FunctionDeclaration(
+                name="inspect_code",
+                description="Read-only inspection of Billy's own codebase (list files, read line ranges, search text, check git status or diff). Always inspect before calling self_edit.",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "action": types.Schema(
+                            type=types.Type.STRING,
+                            enum=["list", "read", "search", "status", "diff"],
+                            description="Inspection action to perform.",
+                        ),
+                        "path": types.Schema(
+                            type=types.Type.STRING,
+                            description="Relative repo file path (required for 'read', optional filter for 'search' or 'diff').",
+                        ),
+                        "query": types.Schema(
+                            type=types.Type.STRING,
+                            description="Search string or regex (required for 'search').",
+                        ),
+                        "start_line": types.Schema(
+                            type=types.Type.INTEGER,
+                            description="1-indexed start line for 'read' (default 1).",
+                        ),
+                        "end_line": types.Schema(
+                            type=types.Type.INTEGER,
+                            description="1-indexed end line for 'read' (default 140).",
+                        ),
+                    },
+                    required=["action"],
+                ),
+            ),
+            types.FunctionDeclaration(
+                name="self_edit",
+                description="Safely edit Billy's own code on a feature branch with automatic syntax, import, and test verification, auto-rollback on failure, git commit, and optional hot-reload after speaking.",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "goal": types.Schema(
+                            type=types.Type.STRING,
+                            description="Short description of the change for the commit message.",
+                        ),
+                        "edits": types.Schema(
+                            type=types.Type.ARRAY,
+                            description="Atomic list of targeted file edits.",
+                            items=types.Schema(
+                                type=types.Type.OBJECT,
+                                properties={
+                                    "path": types.Schema(
+                                        type=types.Type.STRING,
+                                        description="Relative file path in Billy's repo, e.g. 'config.py' or 'tools.py'.",
+                                    ),
+                                    "action": types.Schema(
+                                        type=types.Type.STRING,
+                                        enum=["replace", "create", "delete"],
+                                        description="Edit operation (default 'replace').",
+                                    ),
+                                    "old_text": types.Schema(
+                                        type=types.Type.STRING,
+                                        description="Exact existing text to replace (must match uniquely for 'replace').",
+                                    ),
+                                    "new_text": types.Schema(
+                                        type=types.Type.STRING,
+                                        description="Replacement text (or full content for 'create').",
+                                    ),
+                                    "replace_all": types.Schema(
+                                        type=types.Type.BOOLEAN,
+                                        description="Replace all matches of old_text in the file (default false).",
+                                    ),
+                                },
+                                required=["path"],
+                            ),
+                        ),
+                        "reload": types.Schema(
+                            type=types.Type.BOOLEAN,
+                            description="Hot-reload Billy after this reply finishes (default true).",
+                        ),
+                    },
+                    required=["goal", "edits"],
+                ),
+            ),
+            types.FunctionDeclaration(
+                name="rollback_self_edit",
+                description="Undo Billy's most recent self_edit commit on the feature branch, verify the restored code, and hot-reload.",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "reload": types.Schema(
+                            type=types.Type.BOOLEAN,
+                            description="Hot-reload Billy after rolling back (default true).",
+                        ),
+                    },
                 ),
             ),
         ]
@@ -369,3 +471,24 @@ class ToolRegistry:
 
     def _tool_emote(self, args: dict) -> str:
         return self.motors.emote(str(args.get("action", "tail_wag")))
+
+    def _tool_inspect_code(self, args: dict) -> str:
+        return self.self_editor.inspect(
+            str(args.get("action", "list")),
+            path=str(args.get("path") or ""),
+            query=str(args.get("query") or ""),
+            start_line=int(args.get("start_line") or 1),
+            end_line=int(args.get("end_line") or 140),
+        )
+
+    def _tool_self_edit(self, args: dict) -> str:
+        res = self.self_editor.apply_edits(
+            goal=str(args.get("goal") or ""),
+            edits=list(args.get("edits") or []),
+            reload=bool(args.get("reload", True)),
+        )
+        return json.dumps(res, ensure_ascii=False)
+
+    def _tool_rollback_self_edit(self, args: dict) -> str:
+        res = self.self_editor.rollback_last(reload=bool(args.get("reload", True)))
+        return json.dumps(res, ensure_ascii=False)

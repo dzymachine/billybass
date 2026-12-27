@@ -21,6 +21,7 @@ from config import (
     SILENCE_LEVEL,
 )
 from memory import BillyMemory
+from self_edit import HotReloadRequested
 from tools import ToolRegistry
 from voice import LIVE_OUT_SAMPLE_RATE, MIC_FRAME_BYTES, VoiceEngine
 
@@ -145,6 +146,7 @@ class GeminiLiveSession:
         model_name: str,
         timeout_s: float = CONVERSATION_TIMEOUT,
         resume_handle: str | None = None,
+        greeting_prompt: str | None = None,
     ) -> str | None:
         client = self._create_live_client()
         config = self._build_config(model_name, resume_handle=resume_handle)
@@ -155,6 +157,7 @@ class GeminiLiveSession:
         stop_event = asyncio.Event()
         goodbye_requested = False
         tool_in_flight = False
+        greeting_in_flight = not bool(resume_handle)
         latest_resume_handle: str | None = resume_handle
         reconnect_needed = False
         last_activity_ts = time.perf_counter()
@@ -169,16 +172,23 @@ class GeminiLiveSession:
             tag = "Reconnected" if resume_handle else "Connected"
             print(f"  [Live] {tag} to {model_name} in {(time.perf_counter() - t_conn)*1000:.0f}ms (voice={LIVE_VOICE_NAME}, echo={self.echo_mode})")
 
-            # Flush recent ~200ms pre-buffer so speech immediately after wake word isn't clipped!
-            if not resume_handle:
-                for pre in self.voice.mic.recent_frames()[-6:]:
-                    await session.send_realtime_input(
-                        audio=types.Blob(data=pre, mime_type="audio/pcm;rate=16000")
-                    )
+            # Greet the user right away when woken up or right after a hot-reload
+            if greeting_in_flight:
+                prompt_text = greeting_prompt or (
+                    "Hey Billy! [The user just woke you up with the wake word. "
+                    "Greet them warmly in 2 to 5 words, like 'Hey! How's it going?']"
+                )
+                await session.send_client_content(
+                    turns=types.Content(
+                        role="user",
+                        parts=[types.Part(text=prompt_text)],
+                    ),
+                    turn_complete=True,
+                )
 
             async def _mic_sender():
                 nonlocal last_activity_ts, last_user_speech_ts, first_user_speech_ts
-                nonlocal user_speaking_now, chunks_sent, peak_mic_rms
+                nonlocal user_speaking_now, chunks_sent, peak_mic_rms, greeting_in_flight
                 loop = asyncio.get_running_loop()
                 barge_streak = 0
                 noise_floor = float(SILENCE_LEVEL) * 0.6
@@ -189,9 +199,14 @@ class GeminiLiveSession:
                     except Exception:
                         continue
 
-                    # Pause outgoing audio while a tool call is executing (prevents 1011/1008 server crashes)
+                    # Pause outgoing audio while a tool call or wake greeting is in flight
                     if tool_in_flight:
                         continue
+                    if greeting_in_flight:
+                        if (time.perf_counter() - t_conn) > 4.0:
+                            greeting_in_flight = False
+                        else:
+                            continue
 
                     frame = np.frombuffer(raw, dtype=np.int16)
                     rms = float(np.sqrt(np.mean(frame.astype(np.float32) ** 2)))
@@ -286,11 +301,12 @@ class GeminiLiveSession:
                 except Exception as err:
                     print(f"  [Live Tool] Failed to send tool response: {err}")
                 finally:
+                    last_activity_ts = time.perf_counter()
                     tool_in_flight = False
 
             async def _server_receiver():
                 nonlocal last_activity_ts, turn_first_audio_logged, last_user_speech_ts
-                nonlocal first_user_speech_ts, latest_resume_handle, reconnect_needed
+                nonlocal first_user_speech_ts, latest_resume_handle, reconnect_needed, greeting_in_flight
                 in_transcript_buf: list[str] = []
                 out_transcript_buf: list[str] = []
 
@@ -360,12 +376,20 @@ class GeminiLiveSession:
 
                             # 5. End of model turn
                             if getattr(sc, "turn_complete", False):
+                                greeting_in_flight = False
                                 self.voice.speaker.end_live_turn()
                                 if out_transcript_buf:
                                     print(f"Billy: {''.join(out_transcript_buf).strip()}")
                                     out_transcript_buf.clear()
                                 turn_first_audio_logged = False
                                 last_activity_ts = now
+                                if self.tools.self_editor.reload_pending:
+                                    loop = asyncio.get_running_loop()
+                                    await loop.run_in_executor(
+                                        None, self.voice.speaker.wait_until_idle, 10.0
+                                    )
+                                    stop_event.set()
+                                    break
                                 if goodbye_requested:
                                     await asyncio.sleep(0.4)
                                     stop_event.set()
@@ -413,7 +437,11 @@ class GeminiLiveSession:
 
         return latest_resume_handle if reconnect_needed and not goodbye_requested else None
 
-    def run_conversation(self, timeout_s: float = CONVERSATION_TIMEOUT) -> bool:
+    def run_conversation(
+        self,
+        timeout_s: float = CONVERSATION_TIMEOUT,
+        greeting_prompt: str | None = None,
+    ) -> bool:
         """
         Run a full multi-turn live conversation until goodbye or idle timeout.
         Auto-reconnects seamlessly if Google's Live server drops with 1011/1006.
@@ -435,15 +463,18 @@ class GeminiLiveSession:
                             model_name,
                             timeout_s=timeout_s,
                             resume_handle=resume_handle,
+                            greeting_prompt=greeting_prompt if resume_handle is None else None,
                         )
                     )
                     self.active_model_idx = idx
+                    if self.tools.self_editor.reload_pending:
+                        raise HotReloadRequested(self.tools.self_editor.pending_goal)
                     if next_handle is None:
                         return True
                     print(f"  [Live] Auto-reconnecting session (attempt {attempt + 2}/3)...")
                     resume_handle = next_handle
                 return True
-            except KeyboardInterrupt:
+            except (KeyboardInterrupt, HotReloadRequested):
                 raise
             except Exception as err:
                 print(f"  [Live] {model_name} unavailable ({err})")

@@ -3,6 +3,10 @@
     "gmail": {
       "command": "python3",
       "args": ["gmail_mcp_server.py"]
+    },
+    "imessage": {
+      "disabled": true,
+      "url": "http://<ICLOUD_MAC_LAN_IP>:8765/mcp"
     }
   }
 }

@@ -360,6 +360,8 @@ class RealtimeSpeaker:
 
     def push_live_pcm(self, pcm_bytes: bytes):
         if self.enabled and pcm_bytes:
+            # Flip speaking flag synchronously BEFORE audio hits ALSA so mic mutes with 0ms race window
+            self.is_speaking = True
             self._live_q.put(pcm_bytes)
 
     def end_live_turn(self):
@@ -398,6 +400,8 @@ class RealtimeSpeaker:
                 pending.clear()
                 if turn_active:
                     turn_active = False
+                    # Let ALSA's 80ms hardware buffer finish playing before unmuting mic (prevents echo!)
+                    time.sleep(0.12)
                     self.is_speaking = False
                     self.last_output_rms = 0.0
                     self._last_spoke_end = time.perf_counter()

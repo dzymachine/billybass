@@ -9,10 +9,10 @@ BASE_DIR = Path(__file__).resolve().parent
 VOICE_MODE = os.environ.get("BILLY_MODE", "live").strip().lower()
 
 # Echo handling for Billy's mic-next-to-speaker hardware:
-# "barge_in"    -> Duck speaker echo dynamically; allow loud human speech to interrupt Billy instantly
-# "half_duplex" -> Mute mic upload while Billy speaks (zero self-interruption even in loud rooms)
+# "half_duplex" -> Mute mic upload while Billy speaks (DEFAULT: zero self-interruption / audio glitching on Billy Bass)
+# "barge_in"    -> Duck speaker echo dynamically; allow loud human speech to interrupt Billy
 # "aec"         -> Full-duplex pass-through (use when hardware/PulseAudio AEC is enabled on Pi)
-ECHO_MODE = os.environ.get("BILLY_ECHO_MODE", "barge_in").strip().lower()
+ECHO_MODE = os.environ.get("BILLY_ECHO_MODE", "half_duplex").strip().lower()
 BARGE_IN_RATIO = float(os.environ.get("BILLY_BARGE_IN_RATIO", "2.6"))
 BARGE_IN_MIN_RMS = float(os.environ.get("BILLY_BARGE_IN_MIN_RMS", "1400"))
 

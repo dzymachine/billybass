@@ -114,7 +114,8 @@ class GeminiLiveSession:
             if hasattr(types, "EndSensitivity"):
                 aad_kwargs["end_of_speech_sensitivity"] = types.EndSensitivity.END_SENSITIVITY_HIGH
             if hasattr(types, "StartSensitivity"):
-                aad_kwargs["start_of_speech_sensitivity"] = types.StartSensitivity.START_SENSITIVITY_HIGH
+                # LOW start sensitivity prevents Billy's motor rattle/room clicks from false-triggering
+                aad_kwargs["start_of_speech_sensitivity"] = types.StartSensitivity.START_SENSITIVITY_LOW
             kwargs["realtime_input_config"] = types.RealtimeInputConfig(
                 automatic_activity_detection=types.AutomaticActivityDetection(**aad_kwargs)
             )
@@ -172,7 +173,7 @@ class GeminiLiveSession:
                     rms = float(np.sqrt(np.mean(frame.astype(np.float32) ** 2)))
                     now = time.perf_counter()
                     speaking = self.voice.speaker.is_speaking
-                    post_echo_guard = (now - self.voice.speaker._last_spoke_end) < 0.14
+                    post_echo_guard = (now - self.voice.speaker._last_spoke_end) < 0.22
 
                     payload = raw
                     if speaking or post_echo_guard:
@@ -281,10 +282,11 @@ class GeminiLiveSession:
 
                             # 2. Native server-side barge-in interruption
                             if getattr(sc, "interrupted", False):
-                                print("  [Live] Server interrupted -> flushing audio!")
-                                self.voice.speaker.interrupt()
-                                turn_first_audio_logged = False
-                                out_transcript_buf.clear()
+                                if self.echo_mode != "half_duplex":
+                                    print("  [Live] Server interrupted -> flushing audio!")
+                                    self.voice.speaker.interrupt()
+                                    turn_first_audio_logged = False
+                                    out_transcript_buf.clear()
                                 last_activity_ts = now
                                 continue
 
@@ -338,6 +340,8 @@ class GeminiLiveSession:
                     if not stop_event.is_set():
                         print(f"  [Live] Stream ended: {err}")
                     stop_event.set()
+                    if "1011" in str(err):
+                        raise
 
             async def _idle_watchdog():
                 while not stop_event.is_set():

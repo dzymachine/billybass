@@ -22,10 +22,7 @@ LIVE_MODELS = [
     m
     for m in [
         _ENV_LIVE_MODEL,
-        "gemini-2.5-flash-native-audio-preview-12-2025",
         "gemini-3.1-flash-live-preview",
-        "gemini-2.5-flash-preview-native-audio-dialog",
-        "gemini-live-2.5-flash-preview",
     ]
     if m
 ]

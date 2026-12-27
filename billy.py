@@ -37,7 +37,7 @@ def run_text_loop(agent, voice):
         except HotReloadRequested:
             raise
         except Exception as err:
-            print("Problem:", err)
+            print(f"Problem ({type(err).__name__}): {err}")
 
 
 def _run_pipeline_conversation(agent, voice, conversation_timeout: int):
@@ -113,7 +113,7 @@ def run_voice_loop(
         except (KeyboardInterrupt, HotReloadRequested):
             raise
         except Exception as err:
-            print("Problem:", err)
+            print(f"Problem ({type(err).__name__}): {err}")
             motors.stop_all()
 
 

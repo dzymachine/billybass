@@ -157,7 +157,7 @@ class GeminiLiveSession:
         stop_event = asyncio.Event()
         goodbye_requested = False
         tool_in_flight = False
-        greeting_in_flight = not bool(resume_handle)
+        greeting_in_flight = bool(greeting_prompt) and not bool(resume_handle)
         latest_resume_handle: str | None = resume_handle
         reconnect_needed = False
         last_activity_ts = time.perf_counter()
@@ -172,26 +172,28 @@ class GeminiLiveSession:
             tag = "Reconnected" if resume_handle else "Connected"
             print(f"  [Live] {tag} to {model_name} in {(time.perf_counter() - t_conn)*1000:.0f}ms (voice={LIVE_VOICE_NAME}, echo={self.echo_mode})")
 
-            # Greet the user right away when woken up or right after a hot-reload
+            # Only send an explicit greeting prompt (e.g. after self-edit hot-reload).
+            # On normal wake-ups, flush the mic pre-buffer so speech is heard immediately with zero VAD/tool glitching.
             t_greet = time.perf_counter()
-            if greeting_in_flight:
-                prompt_text = greeting_prompt or (
-                    "Hey Billy! [The user just woke you up with the wake word. "
-                    "Greet them warmly in 2 to 5 words, like 'Hey! How's it going?']"
-                )
+            if greeting_in_flight and greeting_prompt:
                 if "3.1" in model_name:
-                    await session.send_realtime_input(text=prompt_text)
+                    await session.send_realtime_input(text=greeting_prompt)
                 else:
                     await session.send_client_content(
                         turns=[
                             types.Content(
                                 role="user",
-                                parts=[types.Part(text=prompt_text)],
+                                parts=[types.Part(text=greeting_prompt)],
                             )
                         ],
                         turn_complete=True,
                     )
                 t_greet = time.perf_counter()
+            elif not resume_handle:
+                for pre in self.voice.mic.recent_frames()[-6:]:
+                    await session.send_realtime_input(
+                        audio=types.Blob(data=pre, mime_type="audio/pcm;rate=16000")
+                    )
 
             async def _mic_sender():
                 nonlocal last_activity_ts, last_user_speech_ts, first_user_speech_ts

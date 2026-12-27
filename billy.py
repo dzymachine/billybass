@@ -71,7 +71,7 @@ def run_voice_loop(
 
     while True:
         try:
-            print("\nReady! Say 'Hey Jarvis'...")
+            print("\nReady! Say 'Hey Billy'...")
             voice.wait_for_wake_word()
             print("Wake word heard!")
             motors.nod_async()  # 0ms blocking — listen starts immediately!

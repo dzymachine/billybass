@@ -173,18 +173,25 @@ class GeminiLiveSession:
             print(f"  [Live] {tag} to {model_name} in {(time.perf_counter() - t_conn)*1000:.0f}ms (voice={LIVE_VOICE_NAME}, echo={self.echo_mode})")
 
             # Greet the user right away when woken up or right after a hot-reload
+            t_greet = time.perf_counter()
             if greeting_in_flight:
                 prompt_text = greeting_prompt or (
                     "Hey Billy! [The user just woke you up with the wake word. "
                     "Greet them warmly in 2 to 5 words, like 'Hey! How's it going?']"
                 )
-                await session.send_client_content(
-                    turns=types.Content(
-                        role="user",
-                        parts=[types.Part(text=prompt_text)],
-                    ),
-                    turn_complete=True,
-                )
+                if "3.1" in model_name:
+                    await session.send_realtime_input(text=prompt_text)
+                else:
+                    await session.send_client_content(
+                        turns=[
+                            types.Content(
+                                role="user",
+                                parts=[types.Part(text=prompt_text)],
+                            )
+                        ],
+                        turn_complete=True,
+                    )
+                t_greet = time.perf_counter()
 
             async def _mic_sender():
                 nonlocal last_activity_ts, last_user_speech_ts, first_user_speech_ts
@@ -203,7 +210,7 @@ class GeminiLiveSession:
                     if tool_in_flight:
                         continue
                     if greeting_in_flight:
-                        if (time.perf_counter() - t_conn) > 4.0:
+                        if (time.perf_counter() - t_greet) > 4.0:
                             greeting_in_flight = False
                         else:
                             continue

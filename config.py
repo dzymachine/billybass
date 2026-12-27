@@ -31,8 +31,8 @@ LIVE_MODELS = [
 ]
 # Built-in Gemini Live voices: Puck (lively/witty), Charon, Kore, Fenrir (deep), Aoede
 LIVE_VOICE_NAME = os.environ.get("BILLY_LIVE_VOICE", "Puck")
-LIVE_SILENCE_MS = int(os.environ.get("BILLY_LIVE_SILENCE_MS", "400"))
-LIVE_PREFIX_PADDING_MS = int(os.environ.get("BILLY_LIVE_PREFIX_PADDING_MS", "80"))
+LIVE_SILENCE_MS = int(os.environ.get("BILLY_LIVE_SILENCE_MS", "280"))
+LIVE_PREFIX_PADDING_MS = int(os.environ.get("BILLY_LIVE_PREFIX_PADDING_MS", "60"))
 
 # ---------- Gemini Text/Streaming Models (Pipeline & --text Mode) ----------
 # Fast router / conversational models: (model_name, thinking_level), fastest tried first

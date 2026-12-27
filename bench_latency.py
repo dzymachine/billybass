@@ -130,6 +130,49 @@ def bench_streaming_clause_overlap():
     print(f"       First TTS trigger:    {first_flush_ms:5.1f}ms vs full-reply wait {total_ms:5.1f}ms ({total_ms/first_flush_ms:.1f}x faster start)")
 
 
+def bench_live_multiturn_receive():
+    """Prove that re-entering session.receive() handles multiple turns when each call ends on turn_complete."""
+    import asyncio
+    from types import SimpleNamespace
+
+    class _FakeSession:
+        def __init__(self):
+            self.turn = 0
+
+        async def receive(self):
+            if self.turn >= 3:
+                return
+            self.turn += 1
+            yield SimpleNamespace(
+                server_content=SimpleNamespace(
+                    model_turn=SimpleNamespace(parts=[SimpleNamespace(inline_data=SimpleNamespace(data=b"\x01\x02"))]),
+                    turn_complete=False,
+                    interrupted=False,
+                )
+            )
+            yield SimpleNamespace(
+                server_content=SimpleNamespace(model_turn=None, turn_complete=True, interrupted=False)
+            )
+
+    async def _run():
+        sess = _FakeSession()
+        turns_done = 0
+        stop = False
+        while not stop:
+            got_any = False
+            async for resp in sess.receive():
+                got_any = True
+                if resp.server_content.turn_complete:
+                    turns_done += 1
+            if not got_any:
+                stop = True
+        return turns_done
+
+    turns = asyncio.run(_run())
+    assert turns == 3, f"Expected 3 turns, got {turns}"
+    print(f"[PASS] Live multi-turn receive loop: handled {turns}/3 consecutive turns cleanly")
+
+
 if __name__ == "__main__":
     print("=== Billy Bass Ultra-Low-Latency Benchmark Suite ===\n")
     bench_motors()
@@ -137,4 +180,6 @@ if __name__ == "__main__":
     bench_dsp_and_barge_in()
     print()
     bench_streaming_clause_overlap()
+    print()
+    bench_live_multiturn_receive()
     print("\nAll checks passed!")

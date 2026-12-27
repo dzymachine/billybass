@@ -71,7 +71,7 @@ class GeminiLiveSession:
         )
         return [types.Tool(function_declarations=decls)]
 
-    def _build_config(self) -> types.LiveConnectConfig:
+    def _build_config(self, model_name: str) -> types.LiveConnectConfig:
         kwargs: dict[str, Any] = dict(
             response_modalities=["AUDIO"],
             system_instruction=types.Content(
@@ -79,6 +79,20 @@ class GeminiLiveSession:
             ),
             tools=self._build_live_tools(),
         )
+
+        # CRITICAL FOR SUB-500MS LATENCY: disable default thinking on Live native-audio models!
+        # Without this, gemini-2.5-flash-native-audio spends 2-3s thinking before first audio byte.
+        if hasattr(types, "ThinkingConfig"):
+            try:
+                if "2.5" in model_name:
+                    kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+                else:
+                    kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="MINIMAL")
+            except Exception:
+                try:
+                    kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+                except Exception:
+                    pass
 
         # Native voice selection
         if hasattr(types, "SpeechConfig") and hasattr(types, "VoiceConfig"):
@@ -121,7 +135,7 @@ class GeminiLiveSession:
 
     async def _run_session_async(self, model_name: str, timeout_s: float = CONVERSATION_TIMEOUT):
         client = self._create_live_client()
-        config = self._build_config()
+        config = self._build_config(model_name)
 
         t_conn = time.perf_counter()
         self.voice.speaker.start_live_stream(sample_rate=LIVE_OUT_SAMPLE_RATE)
@@ -247,66 +261,77 @@ class GeminiLiveSession:
                 out_transcript_buf: list[str] = []
 
                 try:
-                    async for resp in session.receive():
-                        if stop_event.is_set():
-                            break
-                        now = time.perf_counter()
-
-                        # 1. Server-initiated async tool calls
-                        if getattr(resp, "tool_call", None):
-                            asyncio.create_task(_handle_tool_calls(resp.tool_call))
-
-                        sc = getattr(resp, "server_content", None)
-                        if sc is None:
-                            continue
-
-                        # 2. Native server-side barge-in interruption
-                        if getattr(sc, "interrupted", False):
-                            print("  [Live] Server interrupted -> flushing audio!")
-                            self.voice.speaker.interrupt()
-                            turn_first_audio_logged = False
-                            out_transcript_buf.clear()
-                            last_activity_ts = now
-                            continue
-
-                        # 3. Optional live transcripts for console readability
-                        in_tr = getattr(sc, "input_transcription", None)
-                        if in_tr and getattr(in_tr, "text", None):
-                            in_transcript_buf.append(in_tr.text)
-
-                        out_tr = getattr(sc, "output_transcription", None)
-                        if out_tr and getattr(out_tr, "text", None):
-                            out_transcript_buf.append(out_tr.text)
-
-                        # 4. Native 24kHz PCM audio chunks -> push straight to speaker + mouth-sync!
-                        model_turn = getattr(sc, "model_turn", None)
-                        if model_turn and getattr(model_turn, "parts", None):
-                            for part in model_turn.parts:
-                                inline = getattr(part, "inline_data", None)
-                                if inline and getattr(inline, "data", None):
-                                    if not turn_first_audio_logged:
-                                        turn_first_audio_logged = True
-                                        if in_transcript_buf:
-                                            print(f"You: {''.join(in_transcript_buf).strip()}")
-                                            in_transcript_buf.clear()
-                                        if last_user_speech_ts is not None:
-                                            dt_ms = (now - last_user_speech_ts) * 1000
-                                            print(f"  [Latency] Live User-Stop -> First-Audio: {dt_ms:.0f}ms")
-                                    self.voice.speaker.push_live_pcm(inline.data)
-                                    last_activity_ts = now
-
-                        # 5. End of model turn
-                        if getattr(sc, "turn_complete", False):
-                            self.voice.speaker.end_live_turn()
-                            if out_transcript_buf:
-                                print(f"Billy: {''.join(out_transcript_buf).strip()}")
-                                out_transcript_buf.clear()
-                            turn_first_audio_logged = False
-                            last_activity_ts = now
-                            if goodbye_requested:
-                                await asyncio.sleep(0.4)
-                                stop_event.set()
+                    # CRITICAL: In google-genai, `session.receive()` ends after EVERY `turn_complete`!
+                    # We MUST re-enter `session.receive()` in a while loop to hear turns 2, 3, 4...
+                    while not stop_event.is_set():
+                        got_any = False
+                        async for resp in session.receive():
+                            got_any = True
+                            if stop_event.is_set():
                                 break
+                            now = time.perf_counter()
+
+                            # 1. Server-initiated async tool calls
+                            if getattr(resp, "tool_call", None):
+                                asyncio.create_task(_handle_tool_calls(resp.tool_call))
+
+                            sc = getattr(resp, "server_content", None)
+                            if sc is None:
+                                continue
+
+                            # 2. Native server-side barge-in interruption
+                            if getattr(sc, "interrupted", False):
+                                print("  [Live] Server interrupted -> flushing audio!")
+                                self.voice.speaker.interrupt()
+                                turn_first_audio_logged = False
+                                out_transcript_buf.clear()
+                                last_activity_ts = now
+                                continue
+
+                            # 3. Optional live transcripts for console readability
+                            in_tr = getattr(sc, "input_transcription", None)
+                            if in_tr and getattr(in_tr, "text", None):
+                                in_transcript_buf.append(in_tr.text)
+
+                            out_tr = getattr(sc, "output_transcription", None)
+                            if out_tr and getattr(out_tr, "text", None):
+                                out_transcript_buf.append(out_tr.text)
+
+                            # 4. Native 24kHz PCM audio chunks -> push straight to speaker + mouth-sync!
+                            model_turn = getattr(sc, "model_turn", None)
+                            if model_turn and getattr(model_turn, "parts", None):
+                                for part in model_turn.parts:
+                                    inline = getattr(part, "inline_data", None)
+                                    if inline and getattr(inline, "data", None):
+                                        if not turn_first_audio_logged:
+                                            turn_first_audio_logged = True
+                                            if in_transcript_buf:
+                                                print(f"You: {''.join(in_transcript_buf).strip()}")
+                                                in_transcript_buf.clear()
+                                            if last_user_speech_ts is not None:
+                                                dt_ms = (now - last_user_speech_ts) * 1000
+                                                print(f"  [Latency] Live User-Stop -> First-Audio: {dt_ms:.0f}ms")
+                                        self.voice.speaker.push_live_pcm(inline.data)
+                                        last_activity_ts = now
+
+                            # 5. End of model turn
+                            if getattr(sc, "turn_complete", False):
+                                self.voice.speaker.end_live_turn()
+                                if out_transcript_buf:
+                                    print(f"Billy: {''.join(out_transcript_buf).strip()}")
+                                    out_transcript_buf.clear()
+                                turn_first_audio_logged = False
+                                last_activity_ts = now
+                                if goodbye_requested:
+                                    await asyncio.sleep(0.4)
+                                    stop_event.set()
+                                    break
+                                print("  [Live] Listening...")
+
+                        if not got_any:
+                            # WebSocket closed cleanly by server
+                            stop_event.set()
+                            break
                 except asyncio.CancelledError:
                     raise
                 except Exception as err:

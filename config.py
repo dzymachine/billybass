@@ -37,18 +37,16 @@ LIVE_PREFIX_PADDING_MS = int(os.environ.get("BILLY_LIVE_PREFIX_PADDING_MS", "60"
 # ---------- Gemini Text/Streaming Models (Pipeline & --text Mode) ----------
 # Fast router / conversational models: (model_name, thinking_level), fastest tried first
 MODELS = [
-    ("gemini-2.5-flash-lite", "minimal"),
     ("gemini-3.5-flash-lite", "minimal"),
     ("gemini-3.1-flash-lite", "minimal"),
-    ("gemini-2.5-flash", "minimal"),
     ("gemini-3.7-flash", "low"),
 ]
 
 # Slightly deeper models used for `deep_dive` / grounded synthesis
 DEEP_MODELS = [
-    ("gemini-2.5-flash", "low"),
     ("gemini-3.5-flash-lite", "low"),
     ("gemini-3.7-flash", "low"),
+    ("gemini-3.1-flash-lite", "low"),
 ]
 
 # ---------- Wake Word & Audio ----------

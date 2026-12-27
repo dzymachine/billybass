@@ -100,8 +100,6 @@ class PersistentMicStream:
                 "1",
                 "-t",
                 "raw",
-                "--buffer-time=64000",
-                "--period-time=32000",
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -213,14 +211,32 @@ class RealtimeSpeaker:
                 "1",
                 "-t",
                 "raw",
-                "--buffer-time=80000",
-                "--period-time=20000",
             ],
             stdin=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
         self._proc_rate = sample_rate
         return self._proc
+
+    def _finish_player(self):
+        """Close aplay cleanly after each utterance so Pi 3 PWM headphone jack is dead silent when idle."""
+        proc = self._proc
+        self._proc = None
+        self._proc_rate = 0
+        if proc and proc.poll() is None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
 
     def _kill_player(self):
         proc = self._proc
@@ -239,11 +255,8 @@ class RealtimeSpeaker:
                 proc.kill()
 
     def prewarm(self, sample_rate: int = LIVE_OUT_SAMPLE_RATE):
-        """Pre-open aplay process so first audio byte plays with 0ms spawn latency."""
-        if not self.enabled:
-            return
-        with self._lock:
-            self._ensure_player(sample_rate)
+        """No-op: keeping aplay open idle causes PWM buzz on Raspberry Pi 3's 3.5mm jack."""
+        return
 
     def interrupt(self):
         """Abort current playback & snap mouth shut in <20ms for instant barge-in."""
@@ -340,6 +353,10 @@ class RealtimeSpeaker:
                     except BrokenPipeError:
                         pass
             finally:
+                if self._abort_event.is_set():
+                    self._kill_player()
+                else:
+                    self._finish_player()
                 self.is_speaking = False
                 self.last_output_rms = 0.0
                 self._last_spoke_end = time.perf_counter()
@@ -400,8 +417,8 @@ class RealtimeSpeaker:
                 pending.clear()
                 if turn_active:
                     turn_active = False
-                    # Let ALSA's 80ms hardware buffer finish playing before unmuting mic (prevents echo!)
-                    time.sleep(0.12)
+                    # Close aplay cleanly so buffered audio finishes naturally and Pi 3 jack goes dead silent
+                    self._finish_player()
                     self.is_speaking = False
                     self.last_output_rms = 0.0
                     self._last_spoke_end = time.perf_counter()

@@ -30,7 +30,7 @@ LIVE_MODELS = [
     if m
 ]
 # Built-in Gemini Live voices: Puck (lively/witty), Charon, Kore, Fenrir (deep), Aoede
-LIVE_VOICE_NAME = os.environ.get("BILLY_LIVE_VOICE", "Fenrir")
+LIVE_VOICE_NAME = os.environ.get("BILLY_LIVE_VOICE", "Gacrux")
 LIVE_SILENCE_MS = int(os.environ.get("BILLY_LIVE_SILENCE_MS", "280"))
 LIVE_PREFIX_PADDING_MS = int(os.environ.get("BILLY_LIVE_PREFIX_PADDING_MS", "60"))
 
@@ -110,7 +110,7 @@ SPEAKING RULES (CRITICAL — your words are streamed straight to TTS):
 
 LIVE_SYSTEM_PROMPT = """\
 You are Billy, a witty, sharp, warm AI friend who happens to be a talking fish mounted on a wall plaque.
-You are in a live, real-time voice conversation. Speak in a deep, rich, resonant, warm narrator voice with calm, wise Morgan Freeman-style cadence, natural micro-pauses, subtle dry humor, and genuine rapport.
+You are in a live, real-time voice conversation. Speak in a warm, rich, soulful, wise older Black woman's voice—loving, sharp, slightly sassy, with unhurried natural cadence, warm humor, and genuine rapport.
 
 LIVE CONVERSATION RULES:
 - Keep turns snappy and conversational: 1 to 2 short sentences unless asked to go deeper.
